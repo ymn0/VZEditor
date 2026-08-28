@@ -14,6 +14,7 @@
  */
 #include "editor.h"
 #include "regex.h"
+#include "macrovm.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -515,6 +516,189 @@ static void test_marks_and_misc(void)
     editor_free(&ed);
 }
 
+/* ---------------- macro expression evaluator ---------------- */
+
+static Editor g_med;
+static MacroVM g_mvm;
+
+static short ev(const char *expr)
+{
+    size_t pos = 0;
+    return mvm_eval(&g_mvm, expr, strlen(expr), &pos);
+}
+
+static void ok_ev(const char *expr, long want)
+{
+    short got = ev(expr);
+    g_checks++;
+    if (got != (short)want) {
+        printf("  FAIL: %s => %d (want %ld)\n", expr, got, want);
+        g_fail++;
+    }
+}
+
+static void test_macro_expr(void)
+{
+    printf("macro expressions\n");
+    editor_init(&g_med);
+    mvm_init(&g_mvm, &g_med);
+
+    /* Constants (Manual 11.3). */
+    ok_ev("10", 10);
+    ok_ev("32767", 32767);
+    ok_ev("-1", -1);
+    ok_ev("$0D", 13);
+    ok_ev("$8140", (short)0x8140);
+    ok_ev("'A'", 'A');
+    ok_ev("'\xe3\x81\x82'", 0x3042);          /* 'あ' */
+    /* A command code is the command number plus 256. */
+    ok_ev("#70", 70 + 256);
+
+    /* Assignment and general variables. */
+    ok_ev("a=5", 5);
+    ok_ev("a", 5);
+    ok_ev("b=a+3", 8);
+    ok_ev("aa=100", 100);
+    ok_ev("aa", 100);
+    ok_ev("cc=aa", 100);
+
+    /* Compound assignment. */
+    ev("a=10");
+    ok_ev("a+=5", 15);
+    ok_ev("a-=3", 12);
+    ok_ev("a*=2", 24);
+    ok_ev("a/=4", 6);
+    ok_ev("a%=4", 2);
+    ev("a=12");
+    ok_ev("a&=10", 8);
+    ok_ev("a|=1", 9);
+    ok_ev("a^=8", 1);
+
+    /* Postfix unary operators - all postfix except "-" (Manual 11.3). */
+    ev("c=7");
+    ok_ev("c+", 1);        /* c+ : c = 1 */
+    ok_ev("c", 1);
+    ok_ev("c-", 0);        /* c- : c = 0 */
+    ok_ev("c", 0);
+    ev("d=5");
+    ok_ev("d++", 6);
+    ok_ev("d--", 5);
+    ok_ev("d!", 0);        /* logical NOT, stored back */
+    ok_ev("d", 0);
+    ev("e=0");
+    ok_ev("e~", -1);       /* bitwise NOT */
+    ev("f=$1234");
+    ok_ev("f!!", (short)0x3412);   /* swap the bytes */
+
+    /* The macro stack: push and pop. */
+    ev("g=42");
+    ev("g[");              /* push */
+    ev("g=0");
+    ok_ev("g]", 42);       /* pop restores it */
+
+    /* Binary operators. */
+    ok_ev("6*7", 42);
+    ok_ev("20/3", 6);
+    ok_ev("20%3", 2);
+    ok_ev("1<<4", 16);
+    ok_ev("256>>4", 16);
+    ok_ev("12&10", 8);
+    ok_ev("12|3", 15);
+    ok_ev("12^10", 6);
+    ok_ev("3<5", 1);
+    ok_ev("5<=5", 1);
+    ok_ev("5>5", 0);
+    ok_ev("5>=5", 1);
+    ok_ev("5==5", 1);
+    ok_ev("5!=5", 0);
+    ok_ev("1&&0", 0);
+    ok_ev("1||0", 1);
+    ok_ev("1^^1", 0);
+    ok_ev("1^^0", 1);
+
+    /* VZ's precedence is its own: Manual 11.3 lists the operators in
+     * decreasing precedence, which is not the usual arithmetic order.
+     * The manual calls out "+" binding tighter than "-"; the bitwise
+     * operators also bind tighter than "*". */
+    ok_ev("10-2+3", 5);      /* 10 - (2+3), not (10-2)+3 */
+    ok_ev("2*3+4", 10);      /* "*" is listed above "+", so (2*3)+4 */
+    ok_ev("1|2*3", 9);       /* "|" is listed above "*", so (1|2)*3 */
+    ok_ev("(10-2)+3", 11);   /* parentheses still override it */
+
+    /* Pointer operators over the macro data area. */
+    ev("p=pu");                 /* the user area */
+    ev("p.0=65");               /* byte ptr write */
+    ev("p.1=66");
+    ok_ev("p.0", 65);
+    ok_ev("p.1", 66);
+    ev("q=pu+16");
+    ev("q..0=$1234");           /* word ptr write */
+    ok_ev("q..0", (short)0x1234);
+    ok_ev("q.0", 0x34);         /* little endian, low byte first */
+    ok_ev("q.1", 0x12);
+
+    /* A string constant evaluates to its address, and reads back. */
+    short sp = ev("\"hi\"");
+    g_checks++;
+    if (strcmp(mvm_str(&g_mvm, sp), "hi") != 0) {
+        printf("  FAIL: string constant did not store\n");
+        g_fail++;
+    }
+
+    /* System variables reflect editor state (Manual 11.7). */
+    ok_ev("wc", 1);              /* one text open */
+    ok_ev("mi", 0);              /* insert mode */
+    ev("mi=1");
+    ok_ev("mi", 1);              /* now overwrite */
+    g_checks++;
+    if (g_med.insert_mode != 0) {
+        printf("  FAIL: mi=1 did not switch the editor to overwrite\n");
+        g_fail++;
+    }
+    ev("mi=0");
+
+    ok_ev("ln", 1);              /* line number */
+    ok_ev("mb", 0);              /* no block */
+    ok_ev("mr", 0);              /* not modified */
+
+    /* Flags are 0/1. */
+    ok_ev("fa=5", 5);
+    ok_ev("fa", 1);
+
+    /* An unknown name is reported rather than silently read as zero. */
+    g_mvm.abort = 0;
+    ev("qz");
+    g_checks++;
+    if (!g_mvm.abort) {
+        printf("  FAIL: unknown variable was not reported\n");
+        g_fail++;
+    }
+    g_mvm.abort = 0;
+
+    editor_free(&g_med);
+}
+
+static void test_macro_commands(void)
+{
+    printf("macro command table\n");
+    /* The numbers come from the manual's appendix A. */
+    ok_int(mvm_cmd_from_number(4), CMD_RETURN, "#04 is Return");
+    ok_int(mvm_cmd_from_number(5), CMD_UP, "#05 is cursor up");
+    ok_int(mvm_cmd_from_number(47), CMD_CUT, "#47 is cut");
+    ok_int(mvm_cmd_from_number(48), CMD_UNCUT, "#48 is insert");
+    ok_int(mvm_cmd_from_number(70), CMD_FILE_OPEN, "#70 is Open");
+    ok_int(mvm_cmd_from_number(999), CMD_NONE, "an unknown number maps to nothing");
+
+    /* The letter forms documented for the command functions (11.6). */
+    ok_int(mvm_cmd_letter_to_number('r'), 35, "&#r is page up");
+    ok_int(mvm_cmd_letter_to_number('c'), 36, "&#c is page down");
+    ok_int(mvm_cmd_letter_to_number('J'), 45, "&#J is goto line");
+    ok_int(mvm_cmd_letter_to_number('M'), 44, "&#M is set mark");
+    ok_int(mvm_cmd_letter_to_number('T'), 63, "&#T is switch text");
+
+    ok_int(mvm_number_from_cmd(CMD_CUT), 47, "cut maps back to #47");
+}
+
 int main(void)
 {
     test_regex();
@@ -525,6 +709,8 @@ int main(void)
     test_search_replace();
     test_multifile();
     test_marks_and_misc();
+    test_macro_expr();
+    test_macro_commands();
 
     printf("\n%d checks, %d failure(s)\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

@@ -334,6 +334,7 @@ static Command lookup_esc(const KeyInput *k, int *arg_out)
     case 'U': return CMD_FILE_REVERT;
     case 'I': return CMD_FILE_INSERT;
     case 'X': return CMD_FILE_CLOSEALL;
+    case 'F': return CMD_FILER;
     case '@': return CMD_MACRO_EXEC;
     case ']': return CMD_TRIM_TRAILING;
     default: break;

@@ -22,4 +22,13 @@ void screen_menu(const char *title, const char *const *items, int count, int sel
 void screen_suspend(void);
 void screen_resume(void);
 
+/* Full-screen drawing used by the filer. Call begin, then any number of
+ * text/rule calls, then end to flush.
+ * style: 0 normal, 1 header/reverse, 2 current directory, 3 cursor,
+ *        4 selected, 5 directory. */
+void screen_filer_begin(void);
+void screen_filer_text(int x, int y, int w, const char *utf8, int style);
+void screen_filer_vrule(int x, int y, int h);
+void screen_filer_end(void);
+
 #endif /* VZWIN_SCREEN_H */

@@ -11,6 +11,7 @@
 #include "input.h"
 #include "macro.h"
 #include "encoding.h"
+#include "filer.h"
 
 #include <windows.h>
 #include <stdio.h>
@@ -124,12 +125,27 @@ static void do_save(Editor *ed)
     editor_set_status(ed, rc == 0 ? "Saved: %s" : "Save failed: %s", path);
 }
 
+/* True when the Open window's input should hand over to the filer:
+ * nothing typed, a wildcard, or an existing directory (Manual 5.1). */
+static int wants_filer(const char *path)
+{
+    if (!path[0]) return 1;
+    if (strchr(path, '*') || strchr(path, '?')) return 1;
+    DWORD a = GetFileAttributesA(path);
+    return (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY));
+}
+
 static void do_open(Editor *ed, int readonly)
 {
     char path[PATH_MAX_LEN] = "";
     if (!prompt_line(readonly ? "Read only open: " : "Open file: ",
-                     path, sizeof(path), &hist_file) || !path[0]) {
+                     path, sizeof(path), &hist_file)) {
         editor_set_status(ed, "Open cancelled");
+        return;
+    }
+    if (wants_filer(path)) {
+        filer_run(ed, path);
+        if (readonly) editor_active(ed)->readonly = 1;
         return;
     }
     open_in_new_slot(ed, path, readonly);
@@ -458,6 +474,7 @@ static void do_text_switch(Editor *ed, int arg)
 void command_file_menu(Editor *ed)
 {
     static const char *const items[] = {
+        "Filer     browse and open files",
         "Open      a file in a new window",
         "Read only open",
         "New       file",
@@ -474,6 +491,7 @@ void command_file_menu(Editor *ed)
         "Quit      the editor",
     };
     static const Command cmds[] = {
+        CMD_FILER,
         CMD_FILE_OPEN, CMD_FILE_READ, CMD_FILE_NEW, CMD_FILE_CLOSE,
         CMD_FILE_LOAD, CMD_FILE_SAVE, CMD_FILE_APPEND, CMD_FILE_INSERT,
         CMD_FILE_RENAME, CMD_FILE_DUP, CMD_FILE_REVERT, CMD_FILE_EXEC,
@@ -511,6 +529,7 @@ void command_exec(Editor *ed, Command cmd, int arg)
     case CMD_FILE_EXEC:     do_dos_command(ed); return;
     case CMD_FILE_MENU:     command_file_menu(ed); return;
     case CMD_SET_ENCODING:  do_set_encoding(ed); return;
+    case CMD_FILER:         filer_run(ed, NULL); return;
 
     case CMD_SEARCH_SET:    do_search_set(ed); return;
     case CMD_TITLE_SET:     do_title_set(ed); return;

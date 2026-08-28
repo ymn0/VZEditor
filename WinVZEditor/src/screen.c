@@ -460,6 +460,46 @@ void screen_menu(const char *title, const char *const *items, int count, int sel
     SetConsoleCursorPosition(g_hOut, cpos);
 }
 
+/* ---------------- filer drawing ---------------- */
+
+void screen_filer_begin(void)
+{
+    grid_prepare();
+}
+
+static WORD filer_attr(int style)
+{
+    switch (style) {
+    case 1: return g_attr_reverse;
+    case 2: return g_attr_reverse;
+    case 3: return g_attr_reverse;
+    case 4: return (WORD)((g_attr_normal & 0xF0) | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+    case 5: return (WORD)((g_attr_normal & 0xF0) | FOREGROUND_BLUE | FOREGROUND_GREEN |
+                          FOREGROUND_INTENSITY);
+    default: return g_attr_normal;
+    }
+}
+
+void screen_filer_text(int x, int y, int w, const char *utf8, int style)
+{
+    WORD a = filer_attr(style);
+    fill_row(x, y, w, ' ', a);
+    if (utf8 && *utf8) put_utf8(x, y, utf8, strlen(utf8), w, a);
+}
+
+void screen_filer_vrule(int x, int y, int h)
+{
+    for (int i = 0; i < h; i++) put_cell(x, y + i, 0x2502, g_attr_dim);
+}
+
+void screen_filer_end(void)
+{
+    grid_flush();
+    /* Park the cursor out of the way; the filer draws its own. */
+    COORD pos = { 0, (SHORT)(g_rows - 1) };
+    SetConsoleCursorPosition(g_hOut, pos);
+}
+
 /* ---------------- suspend / resume ---------------- */
 
 static DWORD g_saved_in_mode;

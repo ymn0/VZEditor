@@ -12,6 +12,9 @@ set(VZWIN_CORE_SOURCES
     src/editor.c
     src/regex.c
     src/strutil.c
+    src/mexpr.c
+    src/mvar.c
+    src/mcmd.c
 )
 
 set(VZWIN_WIN32_SOURCES
@@ -23,6 +26,8 @@ set(VZWIN_WIN32_SOURCES
     src/prompt.c
     src/command.c
     src/macro.c
+    src/mfunc.c
+    src/filer.c
 )
 
 if (WIN32)

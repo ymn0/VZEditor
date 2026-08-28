@@ -1,10 +1,11 @@
 /*
  * main.c - entry point for the native Windows VZ Editor port.
  *
- * Usage: vzwin.exe [-r] [-x] [file ...]
+ * Usage: vzwin.exe [-r] [-x] [-i] [+macrofile] [file ...]
  *   -r  open the files read only
  *   -x  treat search strings as regular expressions
  *   -i  ignore case when searching
+ *   +f  load macro definitions from file f
  *
  * VZ can hold several files at once (Manual 2.6); listing more than one
  * on the command line opens them all, with the first one in front.
@@ -13,6 +14,7 @@
 #include "screen.h"
 #include "input.h"
 #include "encoding.h"
+#include "macrovm.h"
 
 #include <windows.h>
 #include <stdio.h>
@@ -48,11 +50,17 @@ int main(int argc, char **argv)
 
     Editor ed;
     editor_init(&ed);
+    mvm_init(mvm_get(), &ed);
 
     int readonly = 0;
     int opened = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
+        /* "+file" loads macro definitions, as VZ's command line does. */
+        if (a[0] == '+' && a[1]) {
+            mvm_load_file(mvm_get(), a + 1);
+            continue;
+        }
         if (a[0] == '-' && a[1]) {
             for (const char *p = a + 1; *p; p++) {
                 if (*p == 'r') readonly = 1;

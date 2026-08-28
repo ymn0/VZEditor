@@ -1,83 +1,226 @@
 /*
- * fileio.c - loads and saves plain UTF-8 text files.
+ * fileio.c - loading and saving text files.
  *
- * VZ Editor's original file format handling (SRC/FILER.ASM, SRC/OPEN.ASM)
- * dealt with Shift-JIS bytes, DOS FCBs and EMS/XMS-backed large-file
- * paging. This port targets modern Windows text workflows instead: it
- * reads/writes UTF-8, accepts both LF and CRLF line endings on load, and
- * always writes CRLF on save (the conventional Windows text-file line
- * ending). See WinVZEditor/README.md for the full list of differences.
+ * VZ's original file handling (SRC/FILER.ASM, SRC/OPEN.ASM) dealt with
+ * DOS FCBs, Shift-JIS bytes and EMS/XMS-backed paging for large files.
+ * This port keeps the buffer in UTF-8 and converts through encoding.c,
+ * so the Shift-JIS files the original produced load and save unchanged
+ * while UTF-8 files work natively too. The line ending each file used
+ * is remembered per buffer and written back out.
  */
 #include "editor.h"
+#include "encoding.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-int editor_load_file(Editor *ed, const char *path)
+/* Reads a whole file into a malloc'd buffer. */
+static unsigned char *read_all(const char *path, size_t *out_len)
 {
     FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-
-    fseek(f, 0, SEEK_END);
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz < 0) { fclose(f); return -1; }
+    if (sz < 0) { fclose(f); return NULL; }
+    rewind(f);
 
-    char *data = (char *)malloc((size_t)sz + 1);
-    if (!data) { fclose(f); return -1; }
+    unsigned char *data = (unsigned char *)malloc((size_t)sz + 1);
+    if (!data) { fclose(f); return NULL; }
     size_t rd = fread(data, 1, (size_t)sz, f);
     fclose(f);
+    data[rd] = 0;
+    *out_len = rd;
+    return data;
+}
 
-    size_t start = 0;
-    if (rd >= 3 && (unsigned char)data[0] == 0xEF &&
-        (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) {
-        start = 3; /* skip UTF-8 BOM */
+/* Decodes a file image into UTF-8 and reports what it was. */
+static char *decode_file(const char *path, Encoding *enc_out, EolStyle *eol_out,
+                         size_t *len_out)
+{
+    size_t raw_len;
+    unsigned char *raw = read_all(path, &raw_len);
+    if (!raw) return NULL;
+
+    Encoding enc = encoding_detect(raw, raw_len);
+    size_t bom = encoding_bom_size(raw, raw_len, enc);
+
+    size_t u8len;
+    char *u8 = encoding_to_utf8(raw + bom, raw_len - bom, enc, &u8len);
+    free(raw);
+    if (!u8) return NULL;
+
+    /* A single CRLF anywhere is enough to call the file CRLF. */
+    EolStyle eol = EOL_LF;
+    for (size_t i = 0; i + 1 < u8len; i++) {
+        if (u8[i] == '\r' && u8[i + 1] == '\n') { eol = EOL_CRLF; break; }
     }
 
-    larr_free(&ed->buf);
-    larr_init(&ed->buf);
+    *enc_out = enc;
+    *eol_out = eol;
+    *len_out = u8len;
+    return u8;
+}
 
-    size_t line_start = start;
-    for (size_t i = start; i <= rd; i++) {
-        if (i == rd || data[i] == '\n') {
+/* Splits UTF-8 text into `dst`, starting at line index `at`. Returns the
+ * number of lines added. */
+static size_t split_lines(LineArray *dst, size_t at, const char *s, size_t len)
+{
+    size_t added = 0;
+    size_t line_start = 0;
+    for (size_t i = 0; i <= len; i++) {
+        if (i == len || s[i] == '\n') {
             size_t end = i;
-            if (end > line_start && data[end - 1] == '\r') end--;
-            larr_insert(&ed->buf, ed->buf.count, data + line_start, end - line_start);
+            if (end > line_start && s[end - 1] == '\r') end--;
+            /* A trailing newline ends the last line; it does not start
+             * an extra empty one. */
+            if (i == len && line_start == i && added > 0) break;
+            larr_insert(dst, at + added, s + line_start, end - line_start);
+            added++;
             line_start = i + 1;
         }
     }
-    if (ed->buf.count == 0) larr_insert(&ed->buf, 0, NULL, 0);
+    return added;
+}
 
-    free(data);
+int editor_load_file(Editor *ed, const char *path)
+{
+    Encoding enc;
+    EolStyle eol;
+    size_t len;
+    char *u8 = decode_file(path, &enc, &eol, &len);
+    if (!u8) return -1;
 
-    size_t n = strlen(path);
-    if (n >= sizeof(ed->filename)) n = sizeof(ed->filename) - 1;
-    memcpy(ed->filename, path, n);
-    ed->filename[n] = 0;
-    ed->has_filename = 1;
-    ed->modified = 0;
-    ed->cur_line = ed->cur_col = ed->top_line = ed->left_col = ed->want_col = 0;
+    TextBuffer *t = editor_active(ed);
+    larr_free(&t->buf);
+    larr_init(&t->buf);
+    split_lines(&t->buf, 0, u8, len);
+    free(u8);
+    if (t->buf.count == 0) larr_insert(&t->buf, 0, NULL, 0);
+
+    snprintf(t->filename, sizeof(t->filename), "%s", path);
+    t->has_filename = 1;
+    t->modified = 0;
+    t->encoding = enc;
+    t->eol = eol;
+    t->cur_line = t->cur_col = t->top_line = t->left_col = t->want_col = 0;
+    t->block_mode = BLOCK_NONE;
     return 0;
+}
+
+/* Serializes a line range into one UTF-8 string with the buffer's line
+ * endings. `l1` is inclusive. */
+static char *serialize(TextBuffer *t, size_t l0, size_t l1, size_t *out_len)
+{
+    const char *nl = (t->eol == EOL_CRLF) ? "\r\n" : "\n";
+    size_t nllen = (t->eol == EOL_CRLF) ? 2 : 1;
+
+    size_t total = 0;
+    for (size_t i = l0; i <= l1 && i < t->buf.count; i++)
+        total += t->buf.lines[i].len + nllen;
+
+    char *out = (char *)malloc(total ? total : 1);
+    if (!out) return NULL;
+    size_t o = 0;
+    for (size_t i = l0; i <= l1 && i < t->buf.count; i++) {
+        Line *l = &t->buf.lines[i];
+        if (l->len) { memcpy(out + o, l->text, l->len); o += l->len; }
+        memcpy(out + o, nl, nllen);
+        o += nllen;
+    }
+    *out_len = o;
+    return out;
+}
+
+static int write_encoded(const char *path, const char *u8, size_t len,
+                         Encoding enc, int append)
+{
+    size_t raw_len;
+    unsigned char *raw = encoding_from_utf8(u8, len, enc, &raw_len);
+    if (!raw) return -1;
+
+    /* When appending, the BOM belongs to the existing file only. */
+    size_t skip = 0;
+    if (append) {
+        if (enc == ENC_UTF8_BOM) skip = 3;
+        else if (enc == ENC_UTF16LE || enc == ENC_UTF16BE) skip = 2;
+        if (skip > raw_len) skip = raw_len;
+    }
+
+    FILE *f = fopen(path, append ? "ab" : "wb");
+    if (!f) { free(raw); return -1; }
+    size_t wr = fwrite(raw + skip, 1, raw_len - skip, f);
+    int ok = (wr == raw_len - skip);
+    if (fclose(f) != 0) ok = 0;
+    free(raw);
+    return ok ? 0 : -1;
 }
 
 int editor_save_file(Editor *ed, const char *path)
 {
-    FILE *f = fopen(path, "wb");
-    if (!f) return -1;
+    TextBuffer *t = editor_active(ed);
+    size_t len;
+    char *u8 = serialize(t, 0, t->buf.count ? t->buf.count - 1 : 0, &len);
+    if (!u8) return -1;
+    int rc = write_encoded(path, u8, len, t->encoding, 0);
+    free(u8);
+    if (rc != 0) return rc;
 
-    for (size_t i = 0; i < ed->buf.count; i++) {
-        Line *l = &ed->buf.lines[i];
-        if (l->len) fwrite(l->text, 1, l->len, f);
-        fwrite("\r\n", 1, 2, f);
-    }
-    fclose(f);
-
-    size_t n = strlen(path);
-    if (n >= sizeof(ed->filename)) n = sizeof(ed->filename) - 1;
-    memcpy(ed->filename, path, n);
-    ed->filename[n] = 0;
-    ed->has_filename = 1;
-    ed->modified = 0;
+    snprintf(t->filename, sizeof(t->filename), "%s", path);
+    t->has_filename = 1;
+    t->modified = 0;
     return 0;
+}
+
+/* ESC A: appends the whole text (or the block) to an existing file. */
+int editor_append_file(Editor *ed, const char *path)
+{
+    TextBuffer *t = editor_active(ed);
+    size_t l0 = 0, l1 = t->buf.count ? t->buf.count - 1 : 0;
+    size_t c0, c1;
+    if (editor_block_range(ed, &l0, &l1, &c0, &c1)) t->block_mode = BLOCK_NONE;
+
+    size_t len;
+    char *u8 = serialize(t, l0, l1, &len);
+    if (!u8) return -1;
+    int rc = write_encoded(path, u8, len, t->encoding, 1);
+    free(u8);
+    return rc;
+}
+
+/* ESC I: reads a file in at the cursor line. */
+int editor_insert_file(Editor *ed, const char *path)
+{
+    TextBuffer *t = editor_active(ed);
+    if (t->readonly) return -2;
+
+    Encoding enc;
+    EolStyle eol;
+    size_t len;
+    char *u8 = decode_file(path, &enc, &eol, &len);
+    if (!u8) return -1;
+
+    size_t added = split_lines(&t->buf, t->cur_line, u8, len);
+    free(u8);
+    t->cur_line += added;
+    if (t->cur_line >= t->buf.count) t->cur_line = t->buf.count - 1;
+    t->cur_col = 0;
+    t->modified = 1;
+    return 0;
+}
+
+/* Saves just the block range - VZ's Save/Append in block mode. */
+int editor_save_block(Editor *ed, const char *path, int append)
+{
+    TextBuffer *t = editor_active(ed);
+    size_t l0, l1, c0, c1;
+    if (!editor_block_range(ed, &l0, &l1, &c0, &c1)) return -2;
+    t->block_mode = BLOCK_NONE;
+
+    size_t len;
+    char *u8 = serialize(t, l0, l1, &len);
+    if (!u8) return -1;
+    int rc = write_encoded(path, u8, len, t->encoding, append);
+    free(u8);
+    return rc;
 }

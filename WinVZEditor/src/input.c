@@ -1,358 +1,420 @@
 /*
- * input.c - console input handling and the VZ-style key bindings.
+ * input.c - console key input and the VZ key bindings.
  *
- * Bindings follow Manual/CHAP02.md ("2.3 カーソルの移動とスクロール"
- * through "2.8 検索と置換"): arrow/Home/End/PgUp/PgDn navigation,
- * BS/DEL/Shift/Ctrl variants for deletion, Ctrl+U to restore deleted
- * characters, Ctrl+B / Ctrl+Y / Ctrl+J / Ctrl+K K / Ctrl+K C for
- * block cut & paste, Ctrl+Q F / Ctrl+C / Ctrl+R / Ctrl+L for search, and
- * an ESC-prefixed file menu (S/O/N/Q/C) standing in for VZ's F1 file
- * menu. Multi-file windows, macros, the DOS command line, EMS/XMS
- * paging and the FEP integration from the original are out of scope for
- * this initial port - see WinVZEditor/README.md.
+ * The bindings follow the command table in Manual/CHAP_A.md, taking the
+ * "標準キー" column where it makes sense on a PC keyboard and the
+ * "IBM版" column for the cursor-pad keys. Two-stroke commands (Ctrl+Q x
+ * and Ctrl+K x) read their second key here and resolve to a single
+ * Command, so the keyboard-macro recorder stores the command rather
+ * than the keystrokes that produced it.
  */
 #include "input.h"
+#include "command.h"
 #include "screen.h"
+#include "macro.h"
 
 #include <windows.h>
-#include <stdio.h>
 #include <string.h>
 
-typedef enum {
-    MODE_NORMAL,
-    MODE_ESC,     /* after ESC, waiting for a menu letter */
-    MODE_CTRL_Q,  /* after Ctrl+Q, waiting for F */
-    MODE_CTRL_K   /* after Ctrl+K, waiting for K or C */
-} InputMode;
+/* ---------------- injected input (macro playback) ---------------- */
 
-static InputMode g_mode = MODE_NORMAL;
+#define INJECT_MAX 4096
 
-static int prompt_line(const char *prompt, char *out, size_t outsz)
+static KeyInput g_inject[INJECT_MAX];
+static int g_inject_head, g_inject_tail;
+
+static int inject_empty(void) { return g_inject_head == g_inject_tail; }
+
+void input_clear_injected(void)
 {
+    g_inject_head = g_inject_tail = 0;
+}
+
+int input_is_replaying(void)
+{
+    return !inject_empty();
+}
+
+void input_inject_key(const KeyInput *k)
+{
+    int next = (g_inject_tail + 1) % INJECT_MAX;
+    if (next == g_inject_head) return; /* queue full: drop */
+    g_inject[g_inject_tail] = *k;
+    g_inject_tail = next;
+}
+
+void input_inject_text(const char *utf8, size_t len)
+{
+    for (size_t i = 0; i < len;) {
+        int cp;
+        int n = utf8_decode(utf8, len, i, &cp);
+        if (n <= 0) break;
+        KeyInput k;
+        memset(&k, 0, sizeof(k));
+        k.ch = cp;
+        k.vk = (cp == '\n') ? VK_RETURN : 0;
+        input_inject_key(&k);
+        i += (size_t)n;
+    }
+}
+
+int input_next_key(KeyInput *out)
+{
+    if (!inject_empty()) {
+        *out = g_inject[g_inject_head];
+        g_inject_head = (g_inject_head + 1) % INJECT_MAX;
+        return 1;
+    }
+
     HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
-    size_t len = 0;
-    out[0] = 0;
     for (;;) {
-        screen_prompt(prompt, out);
         INPUT_RECORD rec;
         DWORD n;
-        if (!ReadConsoleInputW(hIn, &rec, 1, &n) || n == 0) continue;
+        if (!ReadConsoleInputW(hIn, &rec, 1, &n) || n == 0) return 0;
         if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) continue;
-        WORD vk = rec.Event.KeyEvent.wVirtualKeyCode;
-        WCHAR ch = rec.Event.KeyEvent.uChar.UnicodeChar;
-        if (vk == VK_RETURN) return 1;
-        if (vk == VK_ESCAPE) return 0;
-        if (vk == VK_BACK) {
-            if (len > 0) {
-                size_t p = utf8_prev(out, len, len);
-                out[p] = 0;
-                len = p;
-            }
+
+        const KEY_EVENT_RECORD *k = &rec.Event.KeyEvent;
+        WORD vk = k->wVirtualKeyCode;
+        /* Modifier keys on their own are not input. */
+        if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU ||
+            vk == VK_CAPITAL || vk == VK_NUMLOCK || vk == VK_SCROLL)
             continue;
-        }
-        if (ch >= 0x20) {
-            int cp = (int)ch;
-            if (ch >= 0xD800 && ch <= 0xDBFF) {
-                INPUT_RECORD rec2;
-                DWORD n2;
-                do {
-                    if (!ReadConsoleInputW(hIn, &rec2, 1, &n2) || n2 == 0) continue;
-                } while (rec2.EventType != KEY_EVENT || !rec2.Event.KeyEvent.bKeyDown);
-                WCHAR lo = rec2.Event.KeyEvent.uChar.UnicodeChar;
-                cp = 0x10000 + (((int)ch - 0xD800) << 10) + ((int)lo - 0xDC00);
+
+        DWORD cks = k->dwControlKeyState;
+        memset(out, 0, sizeof(*out));
+        out->vk = vk;
+        out->ctrl = (cks & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) ? 1 : 0;
+        out->shift = (cks & SHIFT_PRESSED) ? 1 : 0;
+        out->alt = (cks & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) ? 1 : 0;
+
+        WCHAR ch = k->uChar.UnicodeChar;
+        if (ch >= 0xD800 && ch <= 0xDBFF) {
+            /* Surrogate pair: pull the low half before reporting. */
+            INPUT_RECORD r2;
+            DWORD n2;
+            WCHAR lo = 0;
+            while (ReadConsoleInputW(hIn, &r2, 1, &n2) && n2) {
+                if (r2.EventType == KEY_EVENT && r2.Event.KeyEvent.bKeyDown) {
+                    lo = r2.Event.KeyEvent.uChar.UnicodeChar;
+                    break;
+                }
             }
-            char enc[4];
-            int n2 = utf8_encode(cp, enc);
-            if (len + (size_t)n2 < outsz - 1) {
-                memcpy(out + len, enc, (size_t)n2);
-                len += (size_t)n2;
-                out[len] = 0;
-            }
-        }
-    }
-}
-
-/* Blocking Y/N/Esc confirmation on the status line. Returns 1 for yes,
- * 0 for no, -1 for cancel. */
-static int prompt_confirm(const char *message)
-{
-    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
-    for (;;) {
-        screen_prompt(message, "");
-        INPUT_RECORD rec;
-        DWORD n;
-        if (!ReadConsoleInputW(hIn, &rec, 1, &n) || n == 0) continue;
-        if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) continue;
-        WORD vk = rec.Event.KeyEvent.wVirtualKeyCode;
-        WCHAR ch = rec.Event.KeyEvent.uChar.UnicodeChar;
-        if (vk == VK_ESCAPE) return -1;
-        if (ch == 'y' || ch == 'Y' || vk == VK_RETURN) return 1;
-        if (ch == 'n' || ch == 'N' || ch == ' ') return 0;
-    }
-}
-
-static void do_save(Editor *ed)
-{
-    char path[1024];
-    if (ed->has_filename) {
-        strncpy(path, ed->filename, sizeof(path) - 1);
-        path[sizeof(path) - 1] = 0;
-    } else {
-        if (!prompt_line("Save as: ", path, sizeof(path)) || path[0] == 0) {
-            editor_set_status(ed, "Save cancelled");
-            return;
-        }
-    }
-    if (editor_save_file(ed, path) == 0)
-        editor_set_status(ed, "Saved: %s", path);
-    else
-        editor_set_status(ed, "Save failed: %s", path);
-}
-
-/* Returns 1 if it is safe to proceed (buffer clean, or the user chose
- * to save/discard); 0 if the operation should be aborted. */
-static int confirm_discard(Editor *ed, const char *verb)
-{
-    if (!ed->modified) return 1;
-    char msg[256];
-    snprintf(msg, sizeof(msg), "Save changes before %s? (Y/N/Esc) ", verb);
-    int r = prompt_confirm(msg);
-    if (r < 0) return 0;
-    if (r == 1) do_save(ed);
-    return 1;
-}
-
-static void do_open(Editor *ed)
-{
-    if (!confirm_discard(ed, "opening another file")) {
-        editor_set_status(ed, "Open cancelled");
-        return;
-    }
-    char path[1024];
-    if (!prompt_line("Open file: ", path, sizeof(path)) || path[0] == 0) {
-        editor_set_status(ed, "Open cancelled");
-        return;
-    }
-    if (editor_load_file(ed, path) == 0) {
-        editor_set_status(ed, "Opened: %s", path);
-    } else {
-        editor_new_buffer(ed);
-        strncpy(ed->filename, path, sizeof(ed->filename) - 1);
-        ed->filename[sizeof(ed->filename) - 1] = 0;
-        ed->has_filename = 1;
-        editor_set_status(ed, "New file: %s", path);
-    }
-}
-
-static void do_new(Editor *ed)
-{
-    if (!confirm_discard(ed, "starting a new file")) {
-        editor_set_status(ed, "New cancelled");
-        return;
-    }
-    char path[1024];
-    if (!prompt_line("New file name: ", path, sizeof(path)) || path[0] == 0) {
-        editor_set_status(ed, "New cancelled");
-        return;
-    }
-    editor_new_buffer(ed);
-    strncpy(ed->filename, path, sizeof(ed->filename) - 1);
-    ed->filename[sizeof(ed->filename) - 1] = 0;
-    ed->has_filename = 1;
-    editor_set_status(ed, "New file: %s", path);
-}
-
-static void do_quit(Editor *ed)
-{
-    if (!confirm_discard(ed, "quitting")) {
-        editor_set_status(ed, "Quit cancelled");
-        return;
-    }
-    ed->quit = 1;
-}
-
-static void do_search_prompt(Editor *ed)
-{
-    char s[256];
-    strncpy(s, ed->search, sizeof(s) - 1);
-    s[sizeof(s) - 1] = 0;
-    if (prompt_line("Search: ", s, sizeof(s))) {
-        editor_set_search(ed, s);
-    } else {
-        editor_set_status(ed, "");
-    }
-}
-
-static void handle_normal_key(Editor *ed, const KEY_EVENT_RECORD *k)
-{
-    WORD vk = k->wVirtualKeyCode;
-    WCHAR ch = k->uChar.UnicodeChar;
-    DWORD cks = k->dwControlKeyState;
-    int ctrl = (cks & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
-    int shift = (cks & SHIFT_PRESSED) != 0;
-
-    switch (vk) {
-    case VK_ESCAPE:
-        g_mode = MODE_ESC;
-        editor_set_status(ed, "ESC- S)ave O)pen N)ew Q)uit C)lose");
-        return;
-    case VK_LEFT:
-        if (shift) editor_move_word_left(ed);
-        else if (ctrl) editor_move_line_start(ed);
-        else editor_move_left(ed);
-        return;
-    case VK_RIGHT:
-        if (shift) editor_move_word_right(ed);
-        else if (ctrl) editor_move_line_end(ed);
-        else editor_move_right(ed);
-        return;
-    case VK_UP:
-        if (ctrl) editor_goto_line(ed, ed->top_line);
-        else editor_move_up(ed);
-        return;
-    case VK_DOWN: {
-        if (ctrl) {
-            int cols, rows;
-            screen_get_size(&cols, &rows);
-            (void)cols;
-            size_t bottom = ed->top_line + (size_t)(rows > 1 ? rows - 2 : 0);
-            editor_goto_line(ed, bottom);
+            out->ch = 0x10000 + (((int)ch - 0xD800) << 10) + ((int)lo - 0xDC00);
         } else {
-            editor_move_down(ed);
+            out->ch = (int)ch;
         }
-        return;
+        return 1;
     }
+}
+
+/* ---------------- geometry helpers ---------------- */
+
+static int page_rows(void)
+{
+    int cols, rows;
+    screen_get_size(&cols, &rows);
+    (void)cols;
+    return (rows > 3) ? rows - 2 : 1;
+}
+
+static int page_cols(void)
+{
+    int cols, rows;
+    screen_get_size(&cols, &rows);
+    (void)rows;
+    return cols > 1 ? cols : 1;
+}
+
+/* ---------------- single-key bindings ---------------- */
+
+Command input_lookup_command(const KeyInput *k, int *arg_out)
+{
+    int arg = 0;
+    Command cmd = CMD_NONE;
+
+    switch (k->vk) {
+    /* Alt+Left/Right stand in for VZ's GRPH+←/→ (appendix: 画面の左端／
+     * 右端), which no PC keyboard has. */
+    case VK_LEFT:
+        if (k->alt) { cmd = CMD_SCREEN_LEFT; arg = page_cols(); }
+        else cmd = k->shift ? CMD_WORD_LEFT : (k->ctrl ? CMD_LINE_START : CMD_LEFT);
+        break;
+    case VK_RIGHT:
+        if (k->alt) { cmd = CMD_SCREEN_RIGHT; arg = page_cols(); }
+        else cmd = k->shift ? CMD_WORD_RIGHT : (k->ctrl ? CMD_LINE_END : CMD_RIGHT);
+        break;
+    case VK_UP:
+        if (k->ctrl) { cmd = CMD_SCREEN_TOP; }
+        else if (k->shift) { cmd = CMD_ROLL_UP; arg = 1; }
+        else cmd = CMD_UP;
+        break;
+    case VK_DOWN:
+        if (k->ctrl) { cmd = CMD_SCREEN_BOTTOM; arg = page_rows(); }
+        else if (k->shift) { cmd = CMD_ROLL_DOWN; arg = 1; }
+        else cmd = CMD_DOWN;
+        break;
     case VK_HOME:
-        if (ctrl) editor_move_buffer_start(ed);
-        else editor_move_line_start(ed);
-        return;
+        cmd = k->ctrl ? CMD_FILE_TOP : CMD_LINE_START;
+        break;
     case VK_END:
-        if (ctrl) editor_move_buffer_end(ed);
-        else editor_move_line_end(ed);
-        return;
-    case VK_PRIOR: {
-        int cols, rows;
-        screen_get_size(&cols, &rows);
-        (void)cols;
-        editor_move_page_up(ed, rows > 2 ? rows - 2 : 1);
-        return;
-    }
-    case VK_NEXT: {
-        int cols, rows;
-        screen_get_size(&cols, &rows);
-        (void)cols;
-        editor_move_page_down(ed, rows > 2 ? rows - 2 : 1);
-        return;
-    }
+        cmd = k->ctrl ? CMD_FILE_END : CMD_LINE_END;
+        break;
+    case VK_PRIOR: /* PgUp */
+        if (k->ctrl) cmd = CMD_FILE_TOP;
+        else if (k->shift) { cmd = CMD_ROLL_UP; arg = 1; }
+        else { cmd = CMD_PAGE_UP; arg = page_rows(); }
+        break;
+    case VK_NEXT: /* PgDn */
+        if (k->ctrl) cmd = CMD_FILE_END;
+        else if (k->shift) { cmd = CMD_ROLL_DOWN; arg = 1; }
+        else { cmd = CMD_PAGE_DOWN; arg = page_rows(); }
+        break;
     case VK_INSERT:
-        ed->insert_mode = !ed->insert_mode;
-        return;
-    case VK_RETURN:
-        editor_insert_newline(ed, shift);
-        return;
-    case VK_BACK:
-        if (ctrl) editor_delete_to_line_start(ed);
-        else if (shift) editor_delete_word_backward(ed);
-        else editor_backspace(ed);
-        return;
+        cmd = k->shift ? CMD_PAGING_MODE : (k->ctrl ? CMD_UNDO_CHAR : CMD_INSERT_MODE);
+        break;
     case VK_DELETE:
-        if (ctrl) editor_delete_to_line_end(ed);
-        else if (shift) editor_delete_word_forward(ed);
-        else editor_delete_forward(ed);
-        return;
+        if (k->ctrl) cmd = CMD_DEL_TO_LINE_END;
+        else if (k->shift) cmd = CMD_DEL_WORD_RIGHT;
+        else cmd = CMD_DELETE;
+        break;
+    case VK_BACK:
+        if (k->ctrl) cmd = CMD_DEL_TO_LINE_START;
+        else if (k->shift) cmd = CMD_DEL_WORD_LEFT;
+        else cmd = CMD_BACKSPACE;
+        break;
+    case VK_RETURN:
+        cmd = k->shift ? CMD_INSERT_LINE : CMD_RETURN;
+        break;
     case VK_TAB:
-        editor_insert_codepoint(ed, '\t');
-        return;
+        cmd = CMD_TAB;
+        break;
+
+    /* Function keys, per the appendix table. */
+    case VK_F1:  cmd = CMD_FILE_MENU; break;
+    case VK_F2:  cmd = CMD_WINDOW_SWITCH; break;
+    case VK_F3:  cmd = CMD_TEXT_SWITCH; break;
+    case VK_F4:  cmd = k->shift ? CMD_SPLIT_POS : CMD_SPLIT_MODE; break;
+    case VK_F5:  cmd = CMD_GRAB_WORD; break;
+    case VK_F6:  cmd = CMD_SEARCH_SET; break;
+    case VK_F7:  cmd = CMD_REPLACE; break;
+    case VK_F8:  cmd = k->shift ? CMD_COPY : CMD_CUT; break;
+    case VK_F9:  cmd = k->shift ? CMD_PASTE : CMD_UNCUT; break;
+    case VK_F10: cmd = CMD_BLOCK; break;
+    case VK_F11: cmd = CMD_PAGING_MODE; break;
+    case VK_F12: cmd = k->shift ? CMD_MACRO_EXEC : CMD_BLOCK; break;
+
     default:
         break;
     }
+    if (cmd != CMD_NONE) { *arg_out = arg; return cmd; }
 
-    if (ctrl && ch != 0 && ch < 0x20) {
-        switch (ch) {
-        case 2:  /* Ctrl+B */
-            editor_toggle_block(ed);
-            return;
-        case 3:  /* Ctrl+C */
-            editor_search_forward(ed);
-            return;
-        case 10: /* Ctrl+J */
-            editor_uncut(ed);
-            return;
-        case 11: /* Ctrl+K */
-            g_mode = MODE_CTRL_K;
-            editor_set_status(ed, "Ctrl+K- K)opy C)opy-paste");
-            return;
-        case 12: /* Ctrl+L */
-            editor_grab_word_as_search(ed);
-            return;
-        case 17: /* Ctrl+Q */
-            g_mode = MODE_CTRL_Q;
-            editor_set_status(ed, "Ctrl+Q- F)ind");
-            return;
-        case 18: /* Ctrl+R */
-            editor_search_backward(ed);
-            return;
-        case 21: /* Ctrl+U */
-            editor_undo_char(ed);
-            return;
-        case 25: /* Ctrl+Y */
-            editor_cut_line(ed);
-            return;
-        default:
-            return;
-        }
+    if (!k->ctrl) { *arg_out = 0; return CMD_NONE; }
+
+    /* Ctrl + letter, the WordStar-style set VZ inherited. */
+    switch (k->vk) {
+    case 'A': cmd = CMD_WORD_LEFT; break;
+    case 'B': cmd = CMD_BLOCK; break;
+    case 'C': cmd = CMD_SEARCH_FWD; arg = page_rows(); break;
+    case 'D': cmd = CMD_RIGHT; break;
+    case 'E': cmd = CMD_UP; break;
+    case 'F': cmd = CMD_WORD_RIGHT; break;
+    case 'G': cmd = CMD_DELETE; break;
+    case 'H': cmd = CMD_BACKSPACE; break;
+    case 'I': cmd = CMD_TAB; break;
+    case 'J': cmd = CMD_UNCUT; break;
+    case 'L': cmd = CMD_GRAB_WORD; break;
+    case 'M': cmd = CMD_RETURN; break;
+    case 'N': cmd = CMD_INSERT_LINE; break;
+    case 'P': cmd = CMD_CTRL_CHAR; break;
+    case 'R': cmd = CMD_SEARCH_BACK; arg = page_rows(); break;
+    case 'S': cmd = CMD_LEFT; break;
+    case 'T': cmd = CMD_DEL_WORD_RIGHT; break;
+    case 'U': cmd = CMD_UNDO_CHAR; break;
+    case 'V': cmd = CMD_INSERT_MODE; break;
+    case 'W': cmd = CMD_ROLL_UP; arg = 1; break;
+    case 'X': cmd = CMD_DOWN; break;
+    case 'Y': cmd = CMD_CUT; break;
+    case 'Z': cmd = CMD_ROLL_DOWN; arg = 1; break;
+    case VK_OEM_4: cmd = CMD_REPEAT; break;       /* Ctrl+[ */
+    case VK_OEM_6: cmd = CMD_TRIM_TRAILING; break;/* Ctrl+] */
+    case '2':      cmd = CMD_PAGING_MODE; break;  /* Ctrl+@ on IBM layouts */
+    default: break;
     }
 
-    if (ch >= 0x20 && ch != 0x7F) {
-        editor_insert_codepoint(ed, (int)ch);
+    *arg_out = arg;
+    return cmd;
+}
+
+/* ---------------- two-stroke prefixes ---------------- */
+
+/* Ctrl+Q x */
+static Command lookup_ctrl_q(const KeyInput *k, int *arg_out)
+{
+    *arg_out = 0;
+    int c = k->ch;
+    if (c >= 'a' && c <= 'z') c = c - 'a' + 'A';
+    if (c == 0 && k->vk >= 'A' && k->vk <= 'Z') c = k->vk;
+
+    switch (c) {
+    case 'F': return CMD_SEARCH_SET;
+    case 'A': return CMD_REPLACE;
+    case 'O': return CMD_REPLACE_AGAIN;
+    case 'S': return CMD_LINE_START;
+    case 'D': return CMD_LINE_END;
+    case 'H': return CMD_DEL_WORD_LEFT;
+    case 'T': return CMD_DEL_TO_LINE_START;
+    case 'Y': return CMD_DEL_TO_LINE_END;
+    case 'U': return CMD_CASE_CONVERT;
+    case 'B': return CMD_BLOCK_JUMP;
+    case 'J': return CMD_GOTO_LINE;
+    case 'M': *arg_out = 0; return CMD_MARK_SET;
+    case 'P': return CMD_LAST_POS;
+    case 'V': return CMD_READONLY_TOGGLE;
+    case 'R': return CMD_FILE_TOP;
+    case 'C': return CMD_FILE_END;
+    case 'E': return CMD_SCREEN_TOP;
+    case 'X': *arg_out = page_rows(); return CMD_SCREEN_BOTTOM;
+    case 'W': *arg_out = 1; return CMD_ROLL_UP;
+    case 'Z': *arg_out = 1; return CMD_ROLL_DOWN;
+    case '[': return CMD_MATCH_BRACKET;
+    default: break;
     }
+    if (c >= '0' && c <= '4') { *arg_out = c - '0'; return CMD_MARK_JUMP; }
+    return CMD_NONE;
 }
 
-static void handle_esc_key(Editor *ed, const KEY_EVENT_RECORD *k)
+/* Ctrl+K x */
+static Command lookup_ctrl_k(const KeyInput *k, int *arg_out)
 {
-    g_mode = MODE_NORMAL;
-    WCHAR ch = k->uChar.UnicodeChar;
-    switch (ch) {
-    case 'S': case 's': do_save(ed); return;
-    case 'O': case 'o': do_open(ed); return;
-    case 'N': case 'n': do_new(ed); return;
-    case 'Q': case 'q': case 'C': case 'c': do_quit(ed); return;
-    default:
-        editor_set_status(ed, "");
-        return;
+    *arg_out = 0;
+    int c = k->ch;
+    if (c >= 'a' && c <= 'z') c = c - 'a' + 'A';
+    if (c == 0 && k->vk >= 'A' && k->vk <= 'Z') c = k->vk;
+
+    switch (c) {
+    case 'K': return CMD_COPY;
+    case 'C': return CMD_PASTE;
+    case 'Y': return CMD_CLEAR_STACK;
+    case 'B': return CMD_BLOCK_RECT;
+    case 'D': return CMD_DUP_LINE;
+    case 'R': return CMD_READONLY_TOGGLE;
+    case 'Z': return CMD_ZENHAN;
+    case 'T': return CMD_TITLE_SET;
+    case 'F': return CMD_SPLIT_POS;
+    case 'E': return CMD_SET_ENCODING;
+    case '_': return CMD_MACRO_INSERT;
+    default: break;
     }
+    if (c >= '0' && c <= '4') { *arg_out = c - '0'; return CMD_MARK_SET; }
+    /* Ctrl+K Ctrl+_ / Ctrl+K on the underscore key. */
+    if (k->vk == VK_OEM_MINUS) return CMD_MACRO_INSERT;
+    return CMD_NONE;
 }
 
-static void handle_ctrlq_key(Editor *ed, const KEY_EVENT_RECORD *k)
+/* ESC x - the file menu letters (Manual 2.5 and appendix). */
+static Command lookup_esc(const KeyInput *k, int *arg_out)
 {
-    g_mode = MODE_NORMAL;
-    WCHAR ch = k->uChar.UnicodeChar;
-    if (ch == 'F' || ch == 'f') do_search_prompt(ed);
-    else editor_set_status(ed, "");
+    *arg_out = 0;
+    int c = k->ch;
+    if (c >= 'a' && c <= 'z') c = c - 'a' + 'A';
+    if (c == 0 && k->vk >= 'A' && k->vk <= 'Z') c = k->vk;
+
+    switch (c) {
+    case 'O': return CMD_FILE_OPEN;
+    case 'R': return CMD_FILE_READ;
+    case 'N': return CMD_FILE_NEW;
+    case 'C': return CMD_FILE_CLOSE;
+    case 'L': return CMD_FILE_LOAD;
+    case 'S': return CMD_FILE_SAVE;
+    case 'A': return CMD_FILE_APPEND;
+    case 'Q': return CMD_FILE_QUIT;
+    case 'E': return CMD_FILE_EXEC;
+    case 'P': return CMD_FILE_RENAME;
+    case 'D': return CMD_FILE_DUP;
+    case 'U': return CMD_FILE_REVERT;
+    case 'I': return CMD_FILE_INSERT;
+    case 'X': return CMD_FILE_CLOSEALL;
+    case '@': return CMD_MACRO_EXEC;
+    case ']': return CMD_TRIM_TRAILING;
+    default: break;
+    }
+    if (k->vk == VK_OEM_6) return CMD_TRIM_TRAILING;
+    return CMD_NONE;
 }
 
-static void handle_ctrlk_key(Editor *ed, const KEY_EVENT_RECORD *k)
+/* ---------------- dispatch ---------------- */
+
+static void dispatch(Editor *ed, const KeyInput *k, Command cmd, int arg)
 {
-    g_mode = MODE_NORMAL;
-    WCHAR ch = k->uChar.UnicodeChar;
-    if (ch == 'K' || ch == 'k') editor_copy_to_register(ed);
-    else if (ch == 'C' || ch == 'c') editor_paste_register(ed);
-    else editor_set_status(ed, "");
+    if (ed->recording) macro_record_key(ed, k, cmd, arg);
+    command_exec(ed, cmd, arg);
+}
+
+/* Reads the second key of a two-stroke command and runs it. */
+static void two_stroke(Editor *ed, const char *hint,
+                       Command (*lookup)(const KeyInput *, int *))
+{
+    editor_set_status(ed, "%s", hint);
+    screen_render(ed);
+
+    KeyInput k2;
+    if (!input_next_key(&k2)) return;
+    if (k2.vk == VK_ESCAPE) { editor_set_status(ed, ""); return; }
+
+    int arg = 0;
+    Command cmd = lookup(&k2, &arg);
+    if (cmd == CMD_NONE) { editor_set_status(ed, "Unknown key sequence"); return; }
+    dispatch(ed, &k2, cmd, arg);
 }
 
 void input_process(Editor *ed)
 {
-    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
-    INPUT_RECORD rec;
-    DWORD n;
-    if (!ReadConsoleInputW(hIn, &rec, 1, &n) || n == 0) return;
-    if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) return;
+    KeyInput k;
+    if (!input_next_key(&k)) return;
 
-    const KEY_EVENT_RECORD *k = &rec.Event.KeyEvent;
-    switch (g_mode) {
-    case MODE_ESC: handle_esc_key(ed, k); return;
-    case MODE_CTRL_Q: handle_ctrlq_key(ed, k); return;
-    case MODE_CTRL_K: handle_ctrlk_key(ed, k); return;
-    case MODE_NORMAL: default: handle_normal_key(ed, k); return;
+    /* Ctrl+_ starts or cancels a keyboard-macro recording. */
+    if (k.ctrl && (k.vk == VK_OEM_MINUS || k.ch == 0x1F)) {
+        macro_toggle_record(ed);
+        return;
     }
+
+    /* Prefixes. */
+    if (k.vk == VK_ESCAPE) {
+        two_stroke(ed, "ESC- O)pen R)ead N)ew C)lose S)ave A)ppend Q)uit "
+                       "E)xec P)ath D)up U)ndo I)nsert X)all @)macro",
+                   lookup_esc);
+        return;
+    }
+    if (k.ctrl && k.vk == 'Q') {
+        two_stroke(ed, "Ctrl+Q- F)ind A)replace O)again J)ump M)ark P)rev "
+                       "B)lock U)case S/D)line R/C)file [)bracket 0-4)mark",
+                   lookup_ctrl_q);
+        return;
+    }
+    if (k.ctrl && k.vk == 'K') {
+        two_stroke(ed, "Ctrl+K- K)opy C)paste Y)clear B)rect D)up R)eadonly "
+                       "Z)enhan T)itle F)split E)ncoding _)macro 0-4)mark",
+                   lookup_ctrl_k);
+        return;
+    }
+
+    int arg = 0;
+    Command cmd = input_lookup_command(&k, &arg);
+    int insertable = (k.ch >= 0x20 && k.ch != 0x7F && !k.ctrl && !k.alt);
+
+    if (cmd == CMD_NONE && !insertable) {
+        /* An unbound key ends a recording (Manual 8.2) or replays the
+         * macro already stored on it. */
+        if (macro_bind_if_recording(ed, &k)) return;
+        if (macro_try_play(ed, &k)) return;
+        return;
+    }
+
+    if (cmd != CMD_NONE) {
+        dispatch(ed, &k, cmd, arg);
+        return;
+    }
+
+    if (ed->recording) macro_record_key(ed, &k, CMD_NONE, 0);
+    editor_insert_codepoint(ed, k.ch);
 }

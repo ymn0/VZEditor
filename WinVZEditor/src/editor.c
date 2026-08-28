@@ -1,16 +1,16 @@
 /*
- * editor.c - text buffer, cursor movement, editing commands and the
- * VZ-style cut & paste / undo model for the native Windows port.
+ * editor.c - text buffers, cursor movement, editing commands, the
+ * VZ-style cut & paste model, search and replace.
  *
- * This reimplements the *behavior* documented for VZ Editor's screen
- * editor (Manual/CHAP02.md - "2.3 カーソルの移動とスクロール" through
- * "2.8 検索と置換") on top of a plain UTF-8 line array; it does not
- * translate the original 8086 assembly (SRC/TEXT.ASM, SRC/LEDIT.ASM,
- * SRC/CORE.ASM, ...), which manipulates raw Shift-JIS bytes and
- * segment-relative pointers that have no meaningful equivalent in a
- * 32/64-bit process.
+ * This reimplements the behavior documented for VZ Editor's screen
+ * editor (Manual/CHAP02.md 2.3-2.8, CHAP04.md 4.6 for rectangular
+ * blocks) on top of plain UTF-8 line arrays. It does not translate the
+ * original 8086 assembly (SRC/TEXT.ASM, SRC/LEDIT.ASM, SRC/CORE.ASM,
+ * ...), which manipulates raw Shift-JIS bytes through segment-relative
+ * pointers with no meaningful 32/64-bit equivalent.
  */
 #include "editor.h"
+#include "regex.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -38,21 +38,25 @@ static void line_reserve(Line *l, size_t need)
     if (need <= l->cap) return;
     size_t newcap = l->cap ? l->cap * 2 : 16;
     while (newcap < need) newcap *= 2;
-    l->text = (char *)realloc(l->text, newcap);
+    char *p = (char *)realloc(l->text, newcap);
+    if (!p) return;
+    l->text = p;
     l->cap = newcap;
 }
 
 void line_set(Line *l, const char *s, size_t len)
 {
     line_reserve(l, len);
-    memcpy(l->text, s, len);
+    if (len && l->text) memcpy(l->text, s, len);
     l->len = len;
 }
 
 void line_insert_bytes(Line *l, size_t at, const char *s, size_t n)
 {
+    if (n == 0) return;
     if (at > l->len) at = l->len;
     line_reserve(l, l->len + n);
+    if (!l->text) return;
     memmove(l->text + at + n, l->text + at, l->len - at);
     memcpy(l->text + at, s, n);
     l->len += n;
@@ -62,8 +66,32 @@ void line_delete_bytes(Line *l, size_t at, size_t n)
 {
     if (at > l->len) at = l->len;
     if (at + n > l->len) n = l->len - at;
+    if (n == 0) return;
     memmove(l->text + at, l->text + at + n, l->len - at - n);
     l->len -= n;
+}
+
+/* Removes the characters occupying display columns [c0,c1). */
+void line_delete_cols(Line *l, size_t c0, size_t c1)
+{
+    if (c1 <= c0) return;
+    size_t b0 = utf8_col_to_byte(l, c0);
+    size_t b1 = utf8_col_to_byte(l, c1);
+    if (b1 > b0) line_delete_bytes(l, b0, b1 - b0);
+}
+
+/* Inserts at a display column, padding the line with spaces when it is
+ * shorter than that column (Manual 4.6: pasting a rectangle past the
+ * end of a line fills the gap with blanks). */
+void line_insert_at_col(Line *l, size_t col, const char *s, size_t n)
+{
+    size_t w = line_display_width(l);
+    if (w < col) {
+        size_t pad = col - w;
+        for (size_t i = 0; i < pad; i++) line_insert_bytes(l, l->len, " ", 1);
+    }
+    size_t at = utf8_col_to_byte(l, col);
+    line_insert_bytes(l, at, s, n);
 }
 
 /* ---------------- LineArray ---------------- */
@@ -88,7 +116,9 @@ static void larr_reserve(LineArray *a, size_t need)
     if (need <= a->cap) return;
     size_t newcap = a->cap ? a->cap * 2 : 32;
     while (newcap < need) newcap *= 2;
-    a->lines = (Line *)realloc(a->lines, newcap * sizeof(Line));
+    Line *p = (Line *)realloc(a->lines, newcap * sizeof(Line));
+    if (!p) return;
+    a->lines = p;
     a->cap = newcap;
 }
 
@@ -96,6 +126,7 @@ void larr_insert(LineArray *a, size_t at, const char *s, size_t len)
 {
     if (at > a->count) at = a->count;
     larr_reserve(a, a->count + 1);
+    if (!a->lines) return;
     memmove(&a->lines[at + 1], &a->lines[at], (a->count - at) * sizeof(Line));
     line_init(&a->lines[at]);
     if (len) line_set(&a->lines[at], s, len);
@@ -110,15 +141,32 @@ void larr_remove(LineArray *a, size_t at)
     a->count--;
 }
 
-/* ---------------- Editor lifecycle ---------------- */
+/* ---------------- Lifecycle ---------------- */
+
+void editor_reset_text(TextBuffer *t)
+{
+    larr_free(&t->buf);
+    memset(t, 0, sizeof(*t));
+    larr_init(&t->buf);
+    larr_insert(&t->buf, 0, NULL, 0);
+    t->in_use = 1;
+    t->encoding = ENC_UTF8;
+    t->eol = EOL_CRLF;
+}
 
 void editor_init(Editor *ed)
 {
     memset(ed, 0, sizeof(*ed));
-    larr_init(&ed->buf);
-    larr_insert(&ed->buf, 0, NULL, 0);
-    ed->insert_mode = 1;
+    for (int i = 0; i < MAX_TEXTS; i++) larr_init(&ed->texts[i].buf);
+    editor_reset_text(&ed->texts[0]);
+    ed->active = 0;
+    ed->other = -1;
+    ed->split = SPLIT_NONE;
+    ed->split_pos = 0;
     ed->kill_stack_top = -1;
+    ed->insert_mode = 1;
+    ed->tab_width = 8;
+    ed->paging = PAGING_PAGE;
 }
 
 static void register_free(Register *r)
@@ -126,26 +174,17 @@ static void register_free(Register *r)
     free(r->text);
     r->text = NULL;
     r->len = 0;
+    r->mode = BLOCK_NONE;
+    r->rect_width = 0;
 }
 
 void editor_free(Editor *ed)
 {
-    larr_free(&ed->buf);
+    for (int i = 0; i < MAX_TEXTS; i++) larr_free(&ed->texts[i].buf);
     for (int i = 0; i <= ed->kill_stack_top; i++) register_free(&ed->kill_stack[i]);
     register_free(&ed->named_reg);
-}
-
-void editor_new_buffer(Editor *ed)
-{
-    larr_free(&ed->buf);
-    larr_init(&ed->buf);
-    larr_insert(&ed->buf, 0, NULL, 0);
-    ed->cur_line = ed->cur_col = ed->top_line = ed->left_col = ed->want_col = 0;
-    ed->modified = 0;
-    ed->readonly = 0;
-    ed->has_filename = 0;
-    ed->filename[0] = 0;
-    ed->block_mode = BLOCK_NONE;
+    for (int i = 0; i < MAX_MACROS; i++) free(ed->macros[i].body);
+    free(ed->rec_buf);
 }
 
 void editor_set_status(Editor *ed, const char *fmt, ...)
@@ -156,7 +195,134 @@ void editor_set_status(Editor *ed, const char *fmt, ...)
     va_end(ap);
 }
 
-/* ---------------- Word classification ---------------- */
+TextBuffer *editor_active(Editor *ed)
+{
+    return &ed->texts[ed->active];
+}
+
+TextBuffer *editor_pane_other(Editor *ed)
+{
+    if (ed->split == SPLIT_NONE) return NULL;
+    if (ed->other < 0 || ed->other >= MAX_TEXTS) return NULL;
+    if (!ed->texts[ed->other].in_use) return NULL;
+    return &ed->texts[ed->other];
+}
+
+int editor_text_count(const Editor *ed)
+{
+    int n = 0;
+    for (int i = 0; i < MAX_TEXTS; i++) if (ed->texts[i].in_use) n++;
+    return n;
+}
+
+int editor_alloc_text(Editor *ed)
+{
+    for (int i = 0; i < MAX_TEXTS; i++) {
+        if (!ed->texts[i].in_use) {
+            editor_reset_text(&ed->texts[i]);
+            return i;
+        }
+    }
+    return -1;
+}
+
+void editor_close_active(Editor *ed)
+{
+    TextBuffer *t = editor_active(ed);
+    larr_free(&t->buf);
+    memset(t, 0, sizeof(*t));
+    larr_init(&t->buf);
+
+    /* Fall back to any other open text; if none is left, start empty. */
+    int next = -1;
+    for (int i = 0; i < MAX_TEXTS; i++) {
+        if (ed->texts[i].in_use) { next = i; break; }
+    }
+    if (next < 0) {
+        editor_reset_text(&ed->texts[0]);
+        ed->active = 0;
+        ed->other = -1;
+        ed->split = SPLIT_NONE;
+        return;
+    }
+    ed->active = next;
+    if (ed->other == ed->active || ed->other < 0 ||
+        !ed->texts[ed->other].in_use) {
+        ed->other = -1;
+        for (int i = 0; i < MAX_TEXTS; i++) {
+            if (ed->texts[i].in_use && i != ed->active) { ed->other = i; break; }
+        }
+    }
+    if (ed->other < 0) ed->split = SPLIT_NONE;
+}
+
+/* F2: swap the front and back windows. */
+void editor_switch_window(Editor *ed)
+{
+    if (ed->other < 0 || !ed->texts[ed->other].in_use) {
+        /* Not split: fall back to cycling through the open texts. */
+        editor_switch_text(ed, -1);
+        return;
+    }
+    int tmp = ed->active;
+    ed->active = ed->other;
+    ed->other = tmp;
+}
+
+/* F3: switch the edited text; n < 0 selects the next one. */
+void editor_switch_text(Editor *ed, int n)
+{
+    if (n >= 0) {
+        if (n < MAX_TEXTS && ed->texts[n].in_use) {
+            ed->other = ed->active;
+            ed->active = n;
+        }
+        return;
+    }
+    for (int step = 1; step <= MAX_TEXTS; step++) {
+        int i = (ed->active + step) % MAX_TEXTS;
+        if (ed->texts[i].in_use) {
+            ed->other = ed->active;
+            ed->active = i;
+            return;
+        }
+    }
+}
+
+/* F4: full screen -> horizontal split -> vertical split -> full. */
+void editor_cycle_split(Editor *ed)
+{
+    if (ed->split == SPLIT_NONE) {
+        if (editor_text_count(ed) < 2) {
+            editor_set_status(ed, "Only one text is open");
+            return;
+        }
+        if (ed->other < 0 || !ed->texts[ed->other].in_use ||
+            ed->other == ed->active) {
+            ed->other = -1;
+            for (int i = 0; i < MAX_TEXTS; i++) {
+                if (ed->texts[i].in_use && i != ed->active) { ed->other = i; break; }
+            }
+        }
+        if (ed->other < 0) return;
+        ed->split = SPLIT_H;
+        ed->split_pos = 0; /* 0 = let the renderer pick the middle */
+    } else if (ed->split == SPLIT_H) {
+        ed->split = SPLIT_V;
+        ed->split_pos = 0;
+    } else {
+        ed->split = SPLIT_NONE;
+    }
+}
+
+void editor_adjust_split(Editor *ed, int delta)
+{
+    if (ed->split == SPLIT_NONE) return;
+    ed->split_pos += delta;
+    if (ed->split_pos < 2) ed->split_pos = 2;
+}
+
+/* ---------------- Character classes ---------------- */
 
 static int is_word_cp(int cp)
 {
@@ -172,41 +338,74 @@ static int is_word_cp(int cp)
 
 /* ---------------- Editing primitives ---------------- */
 
-static Line *cur_line_ptr(Editor *ed) { return &ed->buf.lines[ed->cur_line]; }
+static Line *cur_line_ptr(Editor *ed)
+{
+    TextBuffer *t = editor_active(ed);
+    if (t->cur_line >= t->buf.count) t->cur_line = t->buf.count ? t->buf.count - 1 : 0;
+    return &t->buf.lines[t->cur_line];
+}
+
+static int check_writable(Editor *ed)
+{
+    TextBuffer *t = editor_active(ed);
+    if (t->readonly) {
+        editor_set_status(ed, "Read only");
+        return 0;
+    }
+    return 1;
+}
 
 void editor_insert_codepoint(Editor *ed, int cp)
 {
-    if (ed->readonly) { editor_set_status(ed, "Read only"); return; }
+    if (!check_writable(ed)) return;
+    TextBuffer *t = editor_active(ed);
     char enc[4];
     int n = utf8_encode(cp, enc);
     Line *l = cur_line_ptr(ed);
-    if (!ed->insert_mode && ed->cur_col < l->len) {
-        size_t nb = utf8_next(l->text, l->len, ed->cur_col);
-        line_delete_bytes(l, ed->cur_col, nb - ed->cur_col);
+    if (!ed->insert_mode && t->cur_col < l->len) {
+        size_t nb = utf8_next(l->text, l->len, t->cur_col);
+        line_delete_bytes(l, t->cur_col, nb - t->cur_col);
     }
-    line_insert_bytes(l, ed->cur_col, enc, (size_t)n);
-    ed->cur_col += (size_t)n;
-    ed->want_col = utf8_byte_to_col(l, ed->cur_col);
-    ed->modified = 1;
+    line_insert_bytes(l, t->cur_col, enc, (size_t)n);
+    t->cur_col += (size_t)n;
+    t->want_col = utf8_byte_to_col(l, t->cur_col);
+    t->modified = 1;
+}
+
+void editor_insert_text(Editor *ed, const char *s, size_t len)
+{
+    for (size_t i = 0; i < len;) {
+        if (s[i] == '\n') {
+            editor_insert_newline(ed, 0);
+            i++;
+            continue;
+        }
+        int cp;
+        int n = utf8_decode(s, len, i, &cp);
+        if (n <= 0) break;
+        editor_insert_codepoint(ed, cp);
+        i += (size_t)n;
+    }
 }
 
 void editor_insert_newline(Editor *ed, int before_cursor)
 {
-    if (ed->readonly) { editor_set_status(ed, "Read only"); return; }
+    if (!check_writable(ed)) return;
+    TextBuffer *t = editor_active(ed);
     if (before_cursor) {
-        larr_insert(&ed->buf, ed->cur_line, NULL, 0);
-        ed->cur_line++; /* keep the cursor on its original text */
+        larr_insert(&t->buf, t->cur_line, NULL, 0);
+        t->cur_line++; /* keep the cursor on its original text */
     } else {
         Line *l = cur_line_ptr(ed);
-        size_t taillen = l->len - ed->cur_col;
-        larr_insert(&ed->buf, ed->cur_line + 1, l->text + ed->cur_col, taillen);
-        l = cur_line_ptr(ed); /* may have been reallocated */
-        line_delete_bytes(l, ed->cur_col, taillen);
-        ed->cur_line++;
-        ed->cur_col = 0;
+        size_t taillen = l->len - t->cur_col;
+        larr_insert(&t->buf, t->cur_line + 1, l->text + t->cur_col, taillen);
+        l = &t->buf.lines[t->cur_line]; /* may have been reallocated */
+        line_delete_bytes(l, t->cur_col, taillen);
+        t->cur_line++;
+        t->cur_col = 0;
     }
-    ed->want_col = 0;
-    ed->modified = 1;
+    t->want_col = 0;
+    t->modified = 1;
 }
 
 static void push_undo_cp(Editor *ed, int cp)
@@ -220,83 +419,88 @@ static void push_undo_cp(Editor *ed, int cp)
 
 void editor_backspace(Editor *ed)
 {
-    if (ed->readonly) { editor_set_status(ed, "Read only"); return; }
-    if (ed->cur_col > 0) {
+    if (!check_writable(ed)) return;
+    TextBuffer *t = editor_active(ed);
+    if (t->cur_col > 0) {
         Line *l = cur_line_ptr(ed);
-        size_t prev = utf8_prev(l->text, l->len, ed->cur_col);
+        size_t prev = utf8_prev(l->text, l->len, t->cur_col);
         int cp;
         utf8_decode(l->text, l->len, prev, &cp);
         push_undo_cp(ed, cp);
-        line_delete_bytes(l, prev, ed->cur_col - prev);
-        ed->cur_col = prev;
-        ed->want_col = utf8_byte_to_col(l, ed->cur_col);
-        ed->modified = 1;
-    } else if (ed->cur_line > 0) {
+        line_delete_bytes(l, prev, t->cur_col - prev);
+        t->cur_col = prev;
+        t->want_col = utf8_byte_to_col(l, t->cur_col);
+        t->modified = 1;
+    } else if (t->cur_line > 0) {
         Line *l = cur_line_ptr(ed);
-        Line *prevl = &ed->buf.lines[ed->cur_line - 1];
+        Line *prevl = &t->buf.lines[t->cur_line - 1];
         size_t newcol = prevl->len;
         line_insert_bytes(prevl, prevl->len, l->text, l->len);
-        larr_remove(&ed->buf, ed->cur_line);
-        ed->cur_line--;
-        ed->cur_col = newcol;
-        ed->want_col = utf8_byte_to_col(&ed->buf.lines[ed->cur_line], ed->cur_col);
-        ed->modified = 1;
+        larr_remove(&t->buf, t->cur_line);
+        t->cur_line--;
+        t->cur_col = newcol;
+        t->want_col = utf8_byte_to_col(&t->buf.lines[t->cur_line], t->cur_col);
+        t->modified = 1;
     }
 }
 
 void editor_delete_forward(Editor *ed)
 {
-    if (ed->readonly) { editor_set_status(ed, "Read only"); return; }
+    if (!check_writable(ed)) return;
+    TextBuffer *t = editor_active(ed);
     Line *l = cur_line_ptr(ed);
-    if (ed->cur_col < l->len) {
+    if (t->cur_col < l->len) {
         int cp;
-        int n = utf8_decode(l->text, l->len, ed->cur_col, &cp);
+        int n = utf8_decode(l->text, l->len, t->cur_col, &cp);
         push_undo_cp(ed, cp);
-        line_delete_bytes(l, ed->cur_col, (size_t)n);
-        ed->modified = 1;
-    } else if (ed->cur_line + 1 < ed->buf.count) {
-        Line *nextl = &ed->buf.lines[ed->cur_line + 1];
+        line_delete_bytes(l, t->cur_col, (size_t)n);
+        t->modified = 1;
+    } else if (t->cur_line + 1 < t->buf.count) {
+        Line *nextl = &t->buf.lines[t->cur_line + 1];
         line_insert_bytes(l, l->len, nextl->text, nextl->len);
-        larr_remove(&ed->buf, ed->cur_line + 1);
-        ed->modified = 1;
+        larr_remove(&t->buf, t->cur_line + 1);
+        t->modified = 1;
     }
 }
 
 void editor_delete_to_line_start(Editor *ed)
 {
-    if (ed->readonly) { editor_set_status(ed, "Read only"); return; }
+    if (!check_writable(ed)) return;
+    TextBuffer *t = editor_active(ed);
     Line *l = cur_line_ptr(ed);
-    while (ed->cur_col > 0) {
-        size_t prev = utf8_prev(l->text, l->len, ed->cur_col);
+    while (t->cur_col > 0) {
+        size_t prev = utf8_prev(l->text, l->len, t->cur_col);
         int cp;
         utf8_decode(l->text, l->len, prev, &cp);
         push_undo_cp(ed, cp);
-        line_delete_bytes(l, prev, ed->cur_col - prev);
-        ed->cur_col = prev;
+        line_delete_bytes(l, prev, t->cur_col - prev);
+        t->cur_col = prev;
     }
-    ed->want_col = 0;
-    ed->modified = 1;
+    t->want_col = 0;
+    t->modified = 1;
 }
 
 void editor_delete_to_line_end(Editor *ed)
 {
-    if (ed->readonly) { editor_set_status(ed, "Read only"); return; }
+    if (!check_writable(ed)) return;
+    TextBuffer *t = editor_active(ed);
     Line *l = cur_line_ptr(ed);
-    while (ed->cur_col < l->len) {
+    while (t->cur_col < l->len) {
         int cp;
-        int n = utf8_decode(l->text, l->len, ed->cur_col, &cp);
+        int n = utf8_decode(l->text, l->len, t->cur_col, &cp);
         push_undo_cp(ed, cp);
-        line_delete_bytes(l, ed->cur_col, (size_t)n);
+        line_delete_bytes(l, t->cur_col, (size_t)n);
     }
-    ed->modified = 1;
+    t->modified = 1;
 }
 
 void editor_delete_word_backward(Editor *ed)
 {
-    if (ed->readonly) { editor_set_status(ed, "Read only"); return; }
+    if (!check_writable(ed)) return;
+    TextBuffer *t = editor_active(ed);
     Line *l = cur_line_ptr(ed);
-    if (ed->cur_col == 0) { editor_backspace(ed); return; }
-    size_t pos = ed->cur_col;
+    if (t->cur_col == 0) { editor_backspace(ed); return; }
+    size_t pos = t->cur_col;
     size_t prev = utf8_prev(l->text, l->len, pos);
     int cp;
     utf8_decode(l->text, l->len, prev, &cp);
@@ -307,24 +511,25 @@ void editor_delete_word_backward(Editor *ed)
         if (is_word_cp(cp) != wanted) break;
         pos = prev;
     }
-    while (ed->cur_col > pos) {
-        size_t p2 = utf8_prev(l->text, l->len, ed->cur_col);
+    while (t->cur_col > pos) {
+        size_t p2 = utf8_prev(l->text, l->len, t->cur_col);
         int c2;
         utf8_decode(l->text, l->len, p2, &c2);
         push_undo_cp(ed, c2);
-        line_delete_bytes(l, p2, ed->cur_col - p2);
-        ed->cur_col = p2;
+        line_delete_bytes(l, p2, t->cur_col - p2);
+        t->cur_col = p2;
     }
-    ed->want_col = utf8_byte_to_col(l, ed->cur_col);
-    ed->modified = 1;
+    t->want_col = utf8_byte_to_col(l, t->cur_col);
+    t->modified = 1;
 }
 
 void editor_delete_word_forward(Editor *ed)
 {
-    if (ed->readonly) { editor_set_status(ed, "Read only"); return; }
+    if (!check_writable(ed)) return;
+    TextBuffer *t = editor_active(ed);
     Line *l = cur_line_ptr(ed);
-    if (ed->cur_col >= l->len) { editor_delete_forward(ed); return; }
-    size_t pos = ed->cur_col;
+    if (t->cur_col >= l->len) { editor_delete_forward(ed); return; }
+    size_t pos = t->cur_col;
     int cp;
     utf8_decode(l->text, l->len, pos, &cp);
     int wanted = is_word_cp(cp);
@@ -334,14 +539,14 @@ void editor_delete_word_forward(Editor *ed)
         if (is_word_cp(c2) != wanted) break;
         pos += (size_t)n;
     }
-    while (ed->cur_col < pos) {
+    while (t->cur_col < pos) {
         int c2;
-        int n = utf8_decode(l->text, l->len, ed->cur_col, &c2);
+        int n = utf8_decode(l->text, l->len, t->cur_col, &c2);
         push_undo_cp(ed, c2);
-        line_delete_bytes(l, ed->cur_col, (size_t)n);
+        line_delete_bytes(l, t->cur_col, (size_t)n);
         pos -= (size_t)n;
     }
-    ed->modified = 1;
+    t->modified = 1;
 }
 
 void editor_undo_char(Editor *ed)
@@ -352,303 +557,715 @@ void editor_undo_char(Editor *ed)
     else editor_insert_codepoint(ed, cp);
 }
 
+/* Ctrl+Q U: toggles the case of the block, or of the character under
+ * the cursor when no block is active. */
+void editor_case_convert(Editor *ed)
+{
+    if (!check_writable(ed)) return;
+    TextBuffer *t = editor_active(ed);
+    size_t l0, l1, c0, c1;
+    if (!editor_block_range(ed, &l0, &l1, &c0, &c1)) {
+        l0 = l1 = t->cur_line;
+        c0 = t->cur_col;
+        c1 = utf8_next(t->buf.lines[t->cur_line].text,
+                       t->buf.lines[t->cur_line].len, t->cur_col);
+    }
+    for (size_t li = l0; li <= l1 && li < t->buf.count; li++) {
+        Line *l = &t->buf.lines[li];
+        size_t from = (li == l0) ? c0 : 0;
+        size_t to = (li == l1) ? c1 : l->len;
+        if (from > l->len) from = l->len;
+        if (to > l->len) to = l->len;
+        for (size_t p = from; p < to;) {
+            int cp;
+            int n = utf8_decode(l->text, l->len, p, &cp);
+            if (n <= 0) break;
+            int out = cp;
+            if (cp >= 'a' && cp <= 'z') out = cp - 'a' + 'A';
+            else if (cp >= 'A' && cp <= 'Z') out = cp - 'A' + 'a';
+            if (out != cp) {
+                char enc[4];
+                int en = utf8_encode(out, enc);
+                if (en == n) memcpy(l->text + p, enc, (size_t)n);
+            }
+            p += (size_t)n;
+        }
+    }
+    t->block_mode = BLOCK_NONE;
+    t->modified = 1;
+}
+
+/* Ctrl+K Z: fullwidth <-> halfwidth for ASCII-range characters. */
+void editor_zenhan_convert(Editor *ed)
+{
+    if (!check_writable(ed)) return;
+    TextBuffer *t = editor_active(ed);
+    size_t l0, l1, c0, c1;
+    if (!editor_block_range(ed, &l0, &l1, &c0, &c1)) {
+        l0 = l1 = t->cur_line;
+        c0 = 0;
+        c1 = t->buf.lines[t->cur_line].len;
+    }
+    /* Decide the direction from the first convertible character. */
+    int to_half = -1;
+    for (size_t li = l0; li <= l1 && li < t->buf.count && to_half < 0; li++) {
+        Line *l = &t->buf.lines[li];
+        size_t from = (li == l0) ? c0 : 0;
+        size_t to = (li == l1) ? c1 : l->len;
+        if (to > l->len) to = l->len;
+        for (size_t p = from; p < to;) {
+            int cp;
+            int n = utf8_decode(l->text, l->len, p, &cp);
+            if (n <= 0) break;
+            if (cp_to_halfwidth(cp) != cp) { to_half = 1; break; }
+            if (cp_to_fullwidth(cp) != cp) { to_half = 0; break; }
+            p += (size_t)n;
+        }
+    }
+    if (to_half < 0) { editor_set_status(ed, "Nothing to convert"); return; }
+
+    for (size_t li = l0; li <= l1 && li < t->buf.count; li++) {
+        Line *l = &t->buf.lines[li];
+        size_t from = (li == l0) ? c0 : 0;
+        size_t to = (li == l1) ? c1 : l->len;
+        if (from > l->len) from = l->len;
+        if (to > l->len) to = l->len;
+        for (size_t p = from; p < to;) {
+            int cp;
+            int n = utf8_decode(l->text, l->len, p, &cp);
+            if (n <= 0) break;
+            int out = to_half ? cp_to_halfwidth(cp) : cp_to_fullwidth(cp);
+            if (out != cp) {
+                char enc[4];
+                int en = utf8_encode(out, enc);
+                line_delete_bytes(l, p, (size_t)n);
+                line_insert_bytes(l, p, enc, (size_t)en);
+                if (to >= (size_t)n) to = to - (size_t)n + (size_t)en;
+                p += (size_t)en;
+            } else {
+                p += (size_t)n;
+            }
+        }
+    }
+    t->block_mode = BLOCK_NONE;
+    t->modified = 1;
+    editor_set_status(ed, to_half ? "Converted to halfwidth" : "Converted to fullwidth");
+}
+
+/* ESC ]: strips trailing spaces and tabs, over the block if one is
+ * active (Manual 4.6 recommends this after a rectangular cut). */
+void editor_trim_trailing(Editor *ed)
+{
+    if (!check_writable(ed)) return;
+    TextBuffer *t = editor_active(ed);
+    size_t l0, l1, c0, c1;
+    if (!editor_block_range(ed, &l0, &l1, &c0, &c1)) l0 = l1 = t->cur_line;
+    size_t n = 0;
+    for (size_t li = l0; li <= l1 && li < t->buf.count; li++) {
+        Line *l = &t->buf.lines[li];
+        while (l->len > 0 && (l->text[l->len - 1] == ' ' || l->text[l->len - 1] == '\t')) {
+            l->len--;
+            n++;
+        }
+    }
+    if (t->cur_col > t->buf.lines[t->cur_line].len)
+        t->cur_col = t->buf.lines[t->cur_line].len;
+    t->block_mode = BLOCK_NONE;
+    if (n) t->modified = 1;
+    editor_set_status(ed, "Trimmed %zu character(s)", n);
+}
+
+/* Ctrl+K D: duplicates the current line below the cursor. */
+void editor_dup_line(Editor *ed)
+{
+    if (!check_writable(ed)) return;
+    TextBuffer *t = editor_active(ed);
+    Line *l = &t->buf.lines[t->cur_line];
+    larr_insert(&t->buf, t->cur_line + 1, l->text, l->len);
+    t->cur_line++;
+    t->modified = 1;
+}
+
 /* ---------------- Cursor movement ---------------- */
+
+void editor_save_last_pos(TextBuffer *t)
+{
+    t->last_line = t->cur_line;
+    t->last_col = t->cur_col;
+}
 
 void editor_move_left(Editor *ed)
 {
-    if (ed->cur_col > 0) {
+    TextBuffer *t = editor_active(ed);
+    if (t->cur_col > 0) {
         Line *l = cur_line_ptr(ed);
-        ed->cur_col = utf8_prev(l->text, l->len, ed->cur_col);
-    } else if (ed->cur_line > 0) {
-        ed->cur_line--;
-        ed->cur_col = ed->buf.lines[ed->cur_line].len;
+        t->cur_col = utf8_prev(l->text, l->len, t->cur_col);
+    } else if (t->cur_line > 0) {
+        t->cur_line--;
+        t->cur_col = t->buf.lines[t->cur_line].len;
     }
-    ed->want_col = utf8_byte_to_col(cur_line_ptr(ed), ed->cur_col);
+    t->want_col = utf8_byte_to_col(cur_line_ptr(ed), t->cur_col);
 }
 
 void editor_move_right(Editor *ed)
 {
+    TextBuffer *t = editor_active(ed);
     Line *l = cur_line_ptr(ed);
-    if (ed->cur_col < l->len) {
-        ed->cur_col = utf8_next(l->text, l->len, ed->cur_col);
-    } else if (ed->cur_line + 1 < ed->buf.count) {
-        ed->cur_line++;
-        ed->cur_col = 0;
+    if (t->cur_col < l->len) {
+        t->cur_col = utf8_next(l->text, l->len, t->cur_col);
+    } else if (t->cur_line + 1 < t->buf.count) {
+        t->cur_line++;
+        t->cur_col = 0;
     }
-    ed->want_col = utf8_byte_to_col(cur_line_ptr(ed), ed->cur_col);
+    t->want_col = utf8_byte_to_col(cur_line_ptr(ed), t->cur_col);
 }
 
 static void move_to_want_col(Editor *ed)
 {
+    TextBuffer *t = editor_active(ed);
     Line *l = cur_line_ptr(ed);
-    ed->cur_col = utf8_col_to_byte(l, ed->want_col);
+    t->cur_col = utf8_col_to_byte(l, t->want_col);
 }
 
 void editor_move_up(Editor *ed)
 {
-    if (ed->cur_line == 0) return;
-    ed->cur_line--;
+    TextBuffer *t = editor_active(ed);
+    if (t->cur_line == 0) return;
+    t->cur_line--;
     move_to_want_col(ed);
 }
 
 void editor_move_down(Editor *ed)
 {
-    if (ed->cur_line + 1 >= ed->buf.count) return;
-    ed->cur_line++;
+    TextBuffer *t = editor_active(ed);
+    if (t->cur_line + 1 >= t->buf.count) return;
+    t->cur_line++;
     move_to_want_col(ed);
 }
 
 void editor_move_line_start(Editor *ed)
 {
-    ed->cur_col = 0;
-    ed->want_col = 0;
+    TextBuffer *t = editor_active(ed);
+    t->cur_col = 0;
+    t->want_col = 0;
 }
 
 void editor_move_line_end(Editor *ed)
 {
+    TextBuffer *t = editor_active(ed);
     Line *l = cur_line_ptr(ed);
-    ed->cur_col = l->len;
-    ed->want_col = utf8_byte_to_col(l, ed->cur_col);
+    t->cur_col = l->len;
+    t->want_col = utf8_byte_to_col(l, t->cur_col);
 }
 
 void editor_move_word_left(Editor *ed)
 {
+    TextBuffer *t = editor_active(ed);
     editor_move_left(ed);
     Line *l = cur_line_ptr(ed);
-    while (ed->cur_col > 0) {
-        size_t prev = utf8_prev(l->text, l->len, ed->cur_col);
+    while (t->cur_col > 0) {
+        size_t prev = utf8_prev(l->text, l->len, t->cur_col);
         int cp;
         utf8_decode(l->text, l->len, prev, &cp);
-        if (cp == ' ' || cp == '\t') { ed->cur_col = prev; continue; }
+        if (cp == ' ' || cp == '\t') { t->cur_col = prev; continue; }
         break;
     }
-    if (ed->cur_col > 0) {
+    if (t->cur_col > 0) {
         int cp0;
-        size_t p = utf8_prev(l->text, l->len, ed->cur_col);
+        size_t p = utf8_prev(l->text, l->len, t->cur_col);
         utf8_decode(l->text, l->len, p, &cp0);
         int wanted = is_word_cp(cp0);
-        while (ed->cur_col > 0) {
-            size_t prev = utf8_prev(l->text, l->len, ed->cur_col);
+        while (t->cur_col > 0) {
+            size_t prev = utf8_prev(l->text, l->len, t->cur_col);
             int cp;
             utf8_decode(l->text, l->len, prev, &cp);
             if (is_word_cp(cp) != wanted) break;
-            ed->cur_col = prev;
+            t->cur_col = prev;
         }
     }
-    ed->want_col = utf8_byte_to_col(l, ed->cur_col);
+    t->want_col = utf8_byte_to_col(l, t->cur_col);
 }
 
 void editor_move_word_right(Editor *ed)
 {
+    TextBuffer *t = editor_active(ed);
     Line *l = cur_line_ptr(ed);
-    while (ed->cur_col < l->len) {
+    while (t->cur_col < l->len) {
         int cp;
-        int n = utf8_decode(l->text, l->len, ed->cur_col, &cp);
-        if (cp == ' ' || cp == '\t') { ed->cur_col += (size_t)n; continue; }
+        int n = utf8_decode(l->text, l->len, t->cur_col, &cp);
+        if (cp == ' ' || cp == '\t') { t->cur_col += (size_t)n; continue; }
         break;
     }
-    if (ed->cur_col < l->len) {
+    if (t->cur_col < l->len) {
         int cp0;
-        utf8_decode(l->text, l->len, ed->cur_col, &cp0);
+        utf8_decode(l->text, l->len, t->cur_col, &cp0);
         int wanted = is_word_cp(cp0);
-        while (ed->cur_col < l->len) {
+        while (t->cur_col < l->len) {
             int cp;
-            int n = utf8_decode(l->text, l->len, ed->cur_col, &cp);
+            int n = utf8_decode(l->text, l->len, t->cur_col, &cp);
             if (is_word_cp(cp) != wanted) break;
-            ed->cur_col += (size_t)n;
+            t->cur_col += (size_t)n;
         }
-    } else if (ed->cur_line + 1 < ed->buf.count) {
-        ed->cur_line++;
-        ed->cur_col = 0;
+    } else if (t->cur_line + 1 < t->buf.count) {
+        t->cur_line++;
+        t->cur_col = 0;
         l = cur_line_ptr(ed);
     }
-    ed->want_col = utf8_byte_to_col(l, ed->cur_col);
+    t->want_col = utf8_byte_to_col(l, t->cur_col);
 }
 
 void editor_move_buffer_start(Editor *ed)
 {
-    ed->cur_line = 0;
-    ed->cur_col = 0;
-    ed->want_col = 0;
+    TextBuffer *t = editor_active(ed);
+    editor_save_last_pos(t);
+    t->cur_line = 0;
+    t->cur_col = 0;
+    t->want_col = 0;
 }
 
 void editor_move_buffer_end(Editor *ed)
 {
-    ed->cur_line = ed->buf.count - 1;
-    ed->cur_col = ed->buf.lines[ed->cur_line].len;
-    ed->want_col = utf8_byte_to_col(&ed->buf.lines[ed->cur_line], ed->cur_col);
+    TextBuffer *t = editor_active(ed);
+    editor_save_last_pos(t);
+    t->cur_line = t->buf.count - 1;
+    t->cur_col = t->buf.lines[t->cur_line].len;
+    t->want_col = utf8_byte_to_col(&t->buf.lines[t->cur_line], t->cur_col);
 }
 
 void editor_goto_line(Editor *ed, size_t line)
 {
-    if (ed->buf.count == 0) return;
-    if (line >= ed->buf.count) line = ed->buf.count - 1;
-    ed->cur_line = line;
+    TextBuffer *t = editor_active(ed);
+    if (t->buf.count == 0) return;
+    editor_save_last_pos(t);
+    if (line >= t->buf.count) line = t->buf.count - 1;
+    t->cur_line = line;
     move_to_want_col(ed);
 }
 
 void editor_move_page_up(Editor *ed, int page_rows)
 {
+    TextBuffer *t = editor_active(ed);
     if (page_rows < 1) page_rows = 1;
-    if ((size_t)page_rows >= ed->cur_line) ed->cur_line = 0;
-    else ed->cur_line -= (size_t)page_rows;
-    if ((size_t)page_rows >= ed->top_line) ed->top_line = 0;
-    else ed->top_line -= (size_t)page_rows;
+    if ((size_t)page_rows >= t->cur_line) t->cur_line = 0;
+    else t->cur_line -= (size_t)page_rows;
+    if ((size_t)page_rows >= t->top_line) t->top_line = 0;
+    else t->top_line -= (size_t)page_rows;
     move_to_want_col(ed);
 }
 
 void editor_move_page_down(Editor *ed, int page_rows)
 {
+    TextBuffer *t = editor_active(ed);
     if (page_rows < 1) page_rows = 1;
-    ed->cur_line += (size_t)page_rows;
-    if (ed->cur_line >= ed->buf.count) ed->cur_line = ed->buf.count - 1;
-    ed->top_line += (size_t)page_rows;
-    if (ed->top_line >= ed->buf.count) ed->top_line = ed->buf.count ? ed->buf.count - 1 : 0;
+    t->cur_line += (size_t)page_rows;
+    if (t->cur_line >= t->buf.count) t->cur_line = t->buf.count - 1;
+    t->top_line += (size_t)page_rows;
+    if (t->top_line >= t->buf.count) t->top_line = t->buf.count ? t->buf.count - 1 : 0;
     move_to_want_col(ed);
 }
 
-void editor_ensure_visible(Editor *ed, int text_rows, int text_cols)
+/* Shift+PgUp / Shift+PgDn: scroll without moving the cursor off screen. */
+void editor_roll(Editor *ed, int delta)
+{
+    TextBuffer *t = editor_active(ed);
+    if (delta < 0) {
+        size_t d = (size_t)(-delta);
+        t->top_line = (d >= t->top_line) ? 0 : t->top_line - d;
+    } else {
+        t->top_line += (size_t)delta;
+        if (t->top_line >= t->buf.count)
+            t->top_line = t->buf.count ? t->buf.count - 1 : 0;
+    }
+    if (t->cur_line < t->top_line) {
+        t->cur_line = t->top_line;
+        move_to_want_col(ed);
+    }
+}
+
+/* Ctrl+Q [: jumps to the bracket matching the one under the cursor. */
+void editor_match_bracket(Editor *ed)
+{
+    static const char *opens = "([{<";
+    static const char *closes = ")]}>";
+    TextBuffer *t = editor_active(ed);
+    Line *l = cur_line_ptr(ed);
+    if (t->cur_col >= l->len) { editor_set_status(ed, "No bracket here"); return; }
+
+    int cp;
+    utf8_decode(l->text, l->len, t->cur_col, &cp);
+    const char *po = strchr(opens, cp);
+    const char *pc = strchr(closes, cp);
+    if (!po && !pc) { editor_set_status(ed, "No bracket here"); return; }
+
+    int dir = po ? 1 : -1;
+    int open_cp = po ? cp : opens[pc - closes];
+    int close_cp = po ? closes[po - opens] : cp;
+    int depth = 0;
+    size_t li = t->cur_line, ci = t->cur_col;
+
+    for (;;) {
+        Line *cl = &t->buf.lines[li];
+        int c2;
+        if (ci < cl->len) {
+            utf8_decode(cl->text, cl->len, ci, &c2);
+            if (c2 == open_cp) depth += 1;
+            else if (c2 == close_cp) depth -= 1;
+            if (depth == 0) {
+                editor_save_last_pos(t);
+                t->cur_line = li;
+                t->cur_col = ci;
+                t->want_col = utf8_byte_to_col(cl, ci);
+                return;
+            }
+        }
+        if (dir > 0) {
+            if (ci < cl->len) ci = utf8_next(cl->text, cl->len, ci);
+            else if (li + 1 < t->buf.count) { li++; ci = 0; }
+            else break;
+        } else {
+            if (ci > 0) ci = utf8_prev(cl->text, cl->len, ci);
+            else if (li > 0) { li--; ci = t->buf.lines[li].len; }
+            else break;
+        }
+    }
+    editor_set_status(ed, "No matching bracket");
+}
+
+void editor_goto_last_pos(Editor *ed)
+{
+    TextBuffer *t = editor_active(ed);
+    size_t ll = t->last_line, lc = t->last_col;
+    editor_save_last_pos(t);
+    if (ll >= t->buf.count) ll = t->buf.count - 1;
+    t->cur_line = ll;
+    Line *l = &t->buf.lines[ll];
+    t->cur_col = (lc > l->len) ? l->len : lc;
+    t->want_col = utf8_byte_to_col(l, t->cur_col);
+}
+
+void editor_set_mark(Editor *ed, int n)
+{
+    if (n < 0 || n >= MARK_COUNT) return;
+    TextBuffer *t = editor_active(ed);
+    t->mark_set[n] = 1;
+    t->mark_line[n] = t->cur_line;
+    t->mark_col[n] = t->cur_col;
+    editor_set_status(ed, "Mark %d set", n);
+}
+
+void editor_jump_mark(Editor *ed, int n)
+{
+    if (n < 0 || n >= MARK_COUNT) return;
+    TextBuffer *t = editor_active(ed);
+    if (!t->mark_set[n]) { editor_set_status(ed, "Mark %d is not set", n); return; }
+    editor_save_last_pos(t);
+    size_t ml = t->mark_line[n];
+    if (ml >= t->buf.count) ml = t->buf.count - 1;
+    t->cur_line = ml;
+    Line *l = &t->buf.lines[ml];
+    t->cur_col = (t->mark_col[n] > l->len) ? l->len : t->mark_col[n];
+    t->want_col = utf8_byte_to_col(l, t->cur_col);
+}
+
+void text_ensure_visible(TextBuffer *t, int text_rows, int text_cols)
 {
     if (text_rows < 1) text_rows = 1;
     if (text_cols < 1) text_cols = 1;
-    if (ed->cur_line < ed->top_line) ed->top_line = ed->cur_line;
-    if (ed->cur_line >= ed->top_line + (size_t)text_rows)
-        ed->top_line = ed->cur_line - (size_t)text_rows + 1;
-    size_t cursor_col = utf8_byte_to_col(cur_line_ptr(ed), ed->cur_col);
-    if (cursor_col < ed->left_col) ed->left_col = cursor_col;
-    if (cursor_col >= ed->left_col + (size_t)text_cols)
-        ed->left_col = cursor_col - (size_t)text_cols + 1;
+    if (t->cur_line >= t->buf.count) t->cur_line = t->buf.count ? t->buf.count - 1 : 0;
+    if (t->cur_line < t->top_line) t->top_line = t->cur_line;
+    if (t->cur_line >= t->top_line + (size_t)text_rows)
+        t->top_line = t->cur_line - (size_t)text_rows + 1;
+    size_t cursor_col = utf8_byte_to_col(&t->buf.lines[t->cur_line], t->cur_col);
+    if (cursor_col < t->left_col) t->left_col = cursor_col;
+    if (cursor_col >= t->left_col + (size_t)text_cols)
+        t->left_col = cursor_col - (size_t)text_cols + 1;
 }
 
 /* ---------------- Block / cut & paste ---------------- */
 
-void editor_toggle_block(Editor *ed)
+void editor_toggle_block(Editor *ed, BlockMode mode)
 {
-    if (ed->block_mode == BLOCK_NONE) {
-        ed->block_mode = BLOCK_LINE;
-        ed->block_anchor_line = ed->cur_line;
-        ed->block_anchor_col = ed->cur_col;
-        editor_set_status(ed, "Block mark set");
-    } else {
-        ed->block_mode = BLOCK_NONE;
+    TextBuffer *t = editor_active(ed);
+    if (t->block_mode != BLOCK_NONE) {
+        t->block_mode = BLOCK_NONE;
+        editor_set_status(ed, "Block cleared");
+        return;
     }
+    t->block_mode = mode;
+    t->block_anchor_line = t->cur_line;
+    t->block_anchor_col = (mode == BLOCK_RECT)
+        ? utf8_byte_to_col(&t->buf.lines[t->cur_line], t->cur_col)
+        : t->cur_col;
+    editor_set_status(ed, mode == BLOCK_RECT ? "Rectangular block" : "Block mark set");
 }
 
-static void kill_push_take(Editor *ed, char *text, size_t len, int is_lines)
+/* A block that was started as a line block becomes a character block as
+ * soon as the cursor moves off the anchor column (Manual 2.7). */
+static BlockMode block_effective_mode(TextBuffer *t)
 {
-    if (ed->kill_stack_top + 1 >= 64) {
+    if (t->block_mode == BLOCK_NONE) return BLOCK_NONE;
+    if (t->block_mode == BLOCK_RECT) return BLOCK_RECT;
+    if (t->cur_col == t->block_anchor_col) return BLOCK_LINE;
+    return BLOCK_CHAR;
+}
+
+int editor_block_range(Editor *ed, size_t *l0, size_t *l1,
+                       size_t *c0, size_t *c1)
+{
+    BlockMode m;
+    return text_block_range(editor_active(ed), l0, l1, c0, c1, &m);
+}
+
+int text_block_range(TextBuffer *t, size_t *l0, size_t *l1,
+                     size_t *c0, size_t *c1, BlockMode *mode_out)
+{
+    BlockMode m = block_effective_mode(t);
+    if (mode_out) *mode_out = m;
+    if (m == BLOCK_NONE) return 0;
+
+    size_t al = t->block_anchor_line, ac = t->block_anchor_col;
+    size_t cl = t->cur_line, cc = t->cur_col;
+    if (m == BLOCK_RECT) cc = utf8_byte_to_col(&t->buf.lines[cl], cc);
+
+    if (al < cl || (al == cl && ac <= cc)) {
+        *l0 = al; *l1 = cl; *c0 = ac; *c1 = cc;
+    } else {
+        *l0 = cl; *l1 = al; *c0 = cc; *c1 = ac;
+    }
+    if (m == BLOCK_RECT) {
+        size_t lo = (*c0 < *c1) ? *c0 : *c1;
+        size_t hi = (*c0 < *c1) ? *c1 : *c0;
+        *c0 = lo; *c1 = hi;
+    } else if (m == BLOCK_LINE) {
+        *c0 = 0;
+        *c1 = (*l1 < t->buf.count) ? t->buf.lines[*l1].len : 0;
+    }
+    if (*l1 >= t->buf.count) *l1 = t->buf.count ? t->buf.count - 1 : 0;
+    return 1;
+}
+
+static void kill_push_take(Editor *ed, char *text, size_t len,
+                           BlockMode mode, size_t rect_width)
+{
+    if (ed->kill_stack_top + 1 >= KILL_STACK_MAX) {
         register_free(&ed->kill_stack[0]);
-        memmove(&ed->kill_stack[0], &ed->kill_stack[1], 63 * sizeof(Register));
+        memmove(&ed->kill_stack[0], &ed->kill_stack[1],
+                (KILL_STACK_MAX - 1) * sizeof(Register));
         ed->kill_stack_top--;
     }
     ed->kill_stack_top++;
     ed->kill_stack[ed->kill_stack_top].text = text;
     ed->kill_stack[ed->kill_stack_top].len = len;
-    ed->kill_stack[ed->kill_stack_top].is_lines = is_lines;
+    ed->kill_stack[ed->kill_stack_top].mode = mode;
+    ed->kill_stack[ed->kill_stack_top].rect_width = rect_width;
 }
 
-/* Serializes [first,last] (inclusive, whole lines) into a malloc'd
- * '\n'-joined buffer and removes those lines from the buffer. */
-static char *cut_line_range(Editor *ed, size_t first, size_t last, size_t *out_len)
+/* Serializes the current block (or the cursor line when no block is
+ * active) into a malloc'd '\n'-joined buffer. When `remove` is set the
+ * text is also deleted from the buffer. */
+static char *capture_block(Editor *ed, int remove, size_t *out_len,
+                           BlockMode *out_mode, size_t *out_rectw)
 {
-    if (last >= ed->buf.count) last = ed->buf.count - 1;
-    size_t total = 0;
-    for (size_t i = first; i <= last; i++) total += ed->buf.lines[i].len + 1;
-    char *out = (char *)malloc(total ? total : 1);
-    size_t off = 0;
-    for (size_t i = first; i <= last; i++) {
-        Line *l = &ed->buf.lines[i];
-        memcpy(out + off, l->text, l->len);
-        off += l->len;
-        out[off++] = '\n';
+    TextBuffer *t = editor_active(ed);
+    size_t l0, l1, c0, c1;
+    BlockMode m = block_effective_mode(t);
+    if (m == BLOCK_NONE) {
+        l0 = l1 = t->cur_line;
+        c0 = 0;
+        c1 = t->buf.lines[l1].len;
+        m = BLOCK_LINE;
+    } else {
+        editor_block_range(ed, &l0, &l1, &c0, &c1);
     }
-    *out_len = off;
-    size_t n = last - first + 1;
-    for (size_t i = 0; i < n; i++) larr_remove(&ed->buf, first);
-    if (ed->buf.count == 0) larr_insert(&ed->buf, 0, NULL, 0);
-    if (ed->cur_line >= ed->buf.count) ed->cur_line = ed->buf.count - 1;
-    ed->cur_col = 0;
+    *out_mode = m;
+    *out_rectw = (m == BLOCK_RECT) ? (c1 - c0) : 0;
+
+    /* Measure. */
+    size_t total = 0;
+    for (size_t li = l0; li <= l1 && li < t->buf.count; li++) {
+        Line *l = &t->buf.lines[li];
+        if (m == BLOCK_RECT) {
+            size_t b0 = utf8_col_to_byte(l, c0), b1 = utf8_col_to_byte(l, c1);
+            total += (b1 > b0 ? b1 - b0 : 0) + 1;
+        } else if (m == BLOCK_CHAR) {
+            size_t from = (li == l0) ? c0 : 0;
+            size_t to = (li == l1) ? c1 : l->len;
+            if (from > l->len) from = l->len;
+            if (to > l->len) to = l->len;
+            total += (to > from ? to - from : 0) + 1;
+        } else {
+            total += l->len + 1;
+        }
+    }
+    char *out = (char *)malloc(total ? total : 1);
+    if (!out) { *out_len = 0; return NULL; }
+
+    size_t o = 0;
+    for (size_t li = l0; li <= l1 && li < t->buf.count; li++) {
+        Line *l = &t->buf.lines[li];
+        size_t from, to;
+        if (m == BLOCK_RECT) {
+            from = utf8_col_to_byte(l, c0);
+            to = utf8_col_to_byte(l, c1);
+        } else if (m == BLOCK_CHAR) {
+            from = (li == l0) ? c0 : 0;
+            to = (li == l1) ? c1 : l->len;
+        } else {
+            from = 0;
+            to = l->len;
+        }
+        if (from > l->len) from = l->len;
+        if (to > l->len) to = l->len;
+        if (to > from) {
+            memcpy(out + o, l->text + from, to - from);
+            o += to - from;
+        }
+        out[o++] = '\n';
+    }
+    *out_len = o;
+
+    if (remove) {
+        if (m == BLOCK_RECT) {
+            for (size_t li = l0; li <= l1 && li < t->buf.count; li++)
+                line_delete_cols(&t->buf.lines[li], c0, c1);
+            t->cur_line = l0;
+            t->cur_col = utf8_col_to_byte(&t->buf.lines[l0], c0);
+        } else if (m == BLOCK_CHAR) {
+            if (l0 == l1) {
+                line_delete_bytes(&t->buf.lines[l0], c0, c1 - c0);
+            } else {
+                Line *first = &t->buf.lines[l0];
+                Line *last = &t->buf.lines[l1];
+                size_t tail_from = (c1 > last->len) ? last->len : c1;
+                line_delete_bytes(first, c0, first->len - c0);
+                line_insert_bytes(first, first->len, last->text + tail_from,
+                                  last->len - tail_from);
+                for (size_t k = l0 + 1; k <= l1 && t->buf.count > l0 + 1; k++)
+                    larr_remove(&t->buf, l0 + 1);
+            }
+            t->cur_line = l0;
+            t->cur_col = c0;
+        } else {
+            size_t n = l1 - l0 + 1;
+            for (size_t i = 0; i < n; i++) larr_remove(&t->buf, l0);
+            if (t->buf.count == 0) larr_insert(&t->buf, 0, NULL, 0);
+            t->cur_line = (l0 < t->buf.count) ? l0 : t->buf.count - 1;
+            t->cur_col = 0;
+        }
+        t->modified = 1;
+    }
+    t->block_mode = BLOCK_NONE;
     return out;
 }
 
-void editor_cut_line(Editor *ed)
+/* Inserts a captured register at the cursor. */
+static void insert_register(Editor *ed, const Register *r)
 {
-    if (ed->readonly) { editor_set_status(ed, "Read only"); return; }
-    size_t len;
-    size_t first = ed->cur_line, last = ed->cur_line;
-    if (ed->block_mode != BLOCK_NONE) {
-        first = ed->cur_line < ed->block_anchor_line ? ed->cur_line : ed->block_anchor_line;
-        last = ed->cur_line > ed->block_anchor_line ? ed->cur_line : ed->block_anchor_line;
-        ed->block_mode = BLOCK_NONE;
+    if (!r->text || r->len == 0) return;
+    TextBuffer *t = editor_active(ed);
+
+    if (r->mode == BLOCK_RECT) {
+        size_t col = utf8_byte_to_col(&t->buf.lines[t->cur_line], t->cur_col);
+        size_t pos = 0, li = t->cur_line;
+        while (pos < r->len) {
+            size_t nl = pos;
+            while (nl < r->len && r->text[nl] != '\n') nl++;
+            while (li >= t->buf.count) larr_insert(&t->buf, t->buf.count, NULL, 0);
+            line_insert_at_col(&t->buf.lines[li], col, r->text + pos, nl - pos);
+            li++;
+            pos = nl + 1;
+        }
+    } else if (r->mode == BLOCK_CHAR) {
+        /* The trailing '\n' of the last fragment is an artifact of the
+         * capture format, not part of the text. */
+        size_t len = r->len;
+        if (len && r->text[len - 1] == '\n') len--;
+        editor_insert_text(ed, r->text, len);
+    } else {
+        size_t pos = 0, at = t->cur_line;
+        while (pos < r->len) {
+            size_t nl = pos;
+            while (nl < r->len && r->text[nl] != '\n') nl++;
+            larr_insert(&t->buf, at, r->text + pos, nl - pos);
+            at++;
+            pos = nl + 1;
+        }
+        t->cur_line = (at < t->buf.count) ? at : t->buf.count - 1;
+        t->cur_col = 0;
     }
-    char *data = cut_line_range(ed, first, last, &len);
-    ed->cur_line = first < ed->buf.count ? first : ed->buf.count - 1;
-    kill_push_take(ed, data, len, 1);
-    ed->modified = 1;
-    ed->want_col = 0;
+    t->modified = 1;
+}
+
+void editor_cut(Editor *ed)
+{
+    if (!check_writable(ed)) return;
+    size_t len, rectw;
+    BlockMode mode;
+    char *data = capture_block(ed, 1, &len, &mode, &rectw);
+    if (!data) return;
+    kill_push_take(ed, data, len, mode, rectw);
+    TextBuffer *t = editor_active(ed);
+    t->want_col = utf8_byte_to_col(&t->buf.lines[t->cur_line], t->cur_col);
 }
 
 void editor_uncut(Editor *ed)
 {
-    if (ed->readonly) { editor_set_status(ed, "Read only"); return; }
+    if (!check_writable(ed)) return;
     if (ed->kill_stack_top < 0) { editor_set_status(ed, "Nothing to restore"); return; }
     Register *r = &ed->kill_stack[ed->kill_stack_top];
-    size_t pos = 0, at = ed->cur_line;
-    while (pos < r->len) {
-        size_t nl = pos;
-        while (nl < r->len && r->text[nl] != '\n') nl++;
-        larr_insert(&ed->buf, at, r->text + pos, nl - pos);
-        at++;
-        pos = nl + 1;
-    }
+    insert_register(ed, r);
     register_free(r);
     ed->kill_stack_top--;
-    ed->cur_line = at < ed->buf.count ? at : ed->buf.count - 1;
-    ed->cur_col = 0;
-    ed->modified = 1;
 }
 
 void editor_copy_to_register(Editor *ed)
 {
-    size_t first = ed->cur_line, last = ed->cur_line;
-    if (ed->block_mode != BLOCK_NONE) {
-        first = ed->cur_line < ed->block_anchor_line ? ed->cur_line : ed->block_anchor_line;
-        last = ed->cur_line > ed->block_anchor_line ? ed->cur_line : ed->block_anchor_line;
-        ed->block_mode = BLOCK_NONE;
-    }
-    if (last >= ed->buf.count) last = ed->buf.count - 1;
-    size_t total = 0;
-    for (size_t i = first; i <= last; i++) total += ed->buf.lines[i].len + 1;
-    char *out = (char *)malloc(total ? total : 1);
-    size_t off = 0;
-    for (size_t i = first; i <= last; i++) {
-        Line *l = &ed->buf.lines[i];
-        memcpy(out + off, l->text, l->len);
-        off += l->len;
-        out[off++] = '\n';
-    }
+    size_t len, rectw;
+    BlockMode mode;
+    char *data = capture_block(ed, 0, &len, &mode, &rectw);
+    if (!data) return;
     register_free(&ed->named_reg);
-    ed->named_reg.text = out;
-    ed->named_reg.len = off;
-    ed->named_reg.is_lines = 1;
-    editor_set_status(ed, "Copied %zu line(s)", last - first + 1);
+    ed->named_reg.text = data;
+    ed->named_reg.len = len;
+    ed->named_reg.mode = mode;
+    ed->named_reg.rect_width = rectw;
+    editor_set_status(ed, "Copied to the block register");
 }
 
 void editor_paste_register(Editor *ed)
 {
-    if (ed->readonly) { editor_set_status(ed, "Read only"); return; }
+    if (!check_writable(ed)) return;
     if (!ed->named_reg.text) { editor_set_status(ed, "Nothing copied"); return; }
-    size_t pos = 0, at = ed->cur_line;
-    while (pos < ed->named_reg.len) {
-        size_t nl = pos;
-        while (nl < ed->named_reg.len && ed->named_reg.text[nl] != '\n') nl++;
-        larr_insert(&ed->buf, at, ed->named_reg.text + pos, nl - pos);
-        at++;
-        pos = nl + 1;
+    insert_register(ed, &ed->named_reg);
+}
+
+void editor_clear_stack(Editor *ed)
+{
+    for (int i = 0; i <= ed->kill_stack_top; i++) register_free(&ed->kill_stack[i]);
+    ed->kill_stack_top = -1;
+    editor_set_status(ed, "Text stack cleared");
+}
+
+/* Ctrl+Q B: jump between the two ends of the block. */
+void editor_block_jump(Editor *ed)
+{
+    TextBuffer *t = editor_active(ed);
+    if (t->block_mode == BLOCK_NONE) { editor_set_status(ed, "No block"); return; }
+    size_t al = t->block_anchor_line, ac = t->block_anchor_col;
+    size_t cl = t->cur_line, cc = t->cur_col;
+    if (t->block_mode == BLOCK_RECT) {
+        t->block_anchor_col = utf8_byte_to_col(&t->buf.lines[cl], cc);
+        t->cur_col = utf8_col_to_byte(&t->buf.lines[al], ac);
+    } else {
+        t->block_anchor_col = cc;
+        t->cur_col = ac;
     }
-    ed->cur_line = at < ed->buf.count ? at : ed->buf.count - 1;
-    ed->cur_col = 0;
-    ed->modified = 1;
+    t->block_anchor_line = cl;
+    t->cur_line = al;
+    if (t->cur_line >= t->buf.count) t->cur_line = t->buf.count - 1;
+    Line *l = &t->buf.lines[t->cur_line];
+    if (t->cur_col > l->len) t->cur_col = l->len;
+    t->want_col = utf8_byte_to_col(l, t->cur_col);
 }
 
 /* ---------------- Search ---------------- */
@@ -660,96 +1277,437 @@ void editor_set_search(Editor *ed, const char *s)
     memcpy(ed->search, s, n);
     ed->search[n] = 0;
     ed->search_len = (int)n;
-    editor_set_status(ed, "Search: %s", ed->search);
+    ed->grab_active = 0;
+    ed->paging = PAGING_SEARCH; /* setting a string switches to search mode */
 }
 
-static int line_find(const Line *l, size_t from, const char *needle, size_t nlen, size_t *at)
+/* Finds `needle` in the line, honoring the regex and ignore-case flags.
+ * `re` may be NULL for a literal search. */
+static int line_find(const Editor *ed, const Regex *re, const Line *l,
+                     size_t from, size_t *ms, size_t *me)
 {
-    if (nlen == 0 || from + nlen > l->len) return 0;
+    if (re) {
+        RegexMatch m;
+        if (!regex_search(re, l->text, l->len, from, &m)) return 0;
+        *ms = m.start[0];
+        *me = m.end[0];
+        return 1;
+    }
+    size_t nlen = (size_t)ed->search_len;
+    if (nlen == 0 || from > l->len || from + nlen > l->len) return 0;
     for (size_t i = from; i + nlen <= l->len; i++) {
-        if (memcmp(l->text + i, needle, nlen) == 0) { *at = i; return 1; }
+        int ok = 1;
+        for (size_t j = 0; j < nlen; j++) {
+            char a = l->text[i + j], b = ed->search[j];
+            if (ed->search_icase) {
+                if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            }
+            if (a != b) { ok = 0; break; }
+        }
+        if (ok) { *ms = i; *me = i + nlen; return 1; }
     }
     return 0;
 }
 
+static Regex *make_regex(const Editor *ed)
+{
+    if (!ed->search_regex) return NULL;
+    return regex_compile(ed->search, (size_t)ed->search_len, ed->search_icase);
+}
+
 int editor_search_forward(Editor *ed)
 {
+    TextBuffer *t = editor_active(ed);
     if (ed->search_len == 0) { editor_set_status(ed, "No search string"); return 0; }
-    size_t start_col = ed->cur_col + 1;
-    for (size_t li = ed->cur_line; li < ed->buf.count; li++) {
-        Line *l = &ed->buf.lines[li];
-        size_t from = (li == ed->cur_line) ? start_col : 0;
-        size_t at;
-        if (from <= l->len && line_find(l, from, ed->search, (size_t)ed->search_len, &at)) {
-            ed->cur_line = li;
-            ed->cur_col = at;
-            ed->want_col = utf8_byte_to_col(l, at);
+    Regex *re = make_regex(ed);
+    if (ed->search_regex && !re) {
+        editor_set_status(ed, "Bad regular expression: %s", ed->search);
+        return 0;
+    }
+    size_t start_col = t->cur_col + 1;
+    for (size_t li = t->cur_line; li < t->buf.count; li++) {
+        Line *l = &t->buf.lines[li];
+        size_t from = (li == t->cur_line) ? start_col : 0;
+        size_t ms, me;
+        if (from <= l->len && line_find(ed, re, l, from, &ms, &me)) {
+            editor_save_last_pos(t);
+            t->cur_line = li;
+            t->cur_col = ms;
+            t->want_col = utf8_byte_to_col(l, ms);
+            regex_free(re);
             editor_set_status(ed, "Found: %s", ed->search);
             return 1;
         }
     }
-    editor_set_status(ed, "Not found: %s", ed->search);
+    regex_free(re);
+    editor_set_status(ed, "String not found");
     return 0;
 }
 
 int editor_search_backward(Editor *ed)
 {
+    TextBuffer *t = editor_active(ed);
     if (ed->search_len == 0) { editor_set_status(ed, "No search string"); return 0; }
-    size_t nlen = (size_t)ed->search_len;
-    for (size_t li = ed->cur_line + 1; li-- > 0;) {
-        Line *l = &ed->buf.lines[li];
-        size_t limit = (li == ed->cur_line) ? ed->cur_col : l->len + 1;
+    Regex *re = make_regex(ed);
+    if (ed->search_regex && !re) {
+        editor_set_status(ed, "Bad regular expression: %s", ed->search);
+        return 0;
+    }
+    for (size_t li = t->cur_line + 1; li-- > 0;) {
+        Line *l = &t->buf.lines[li];
+        size_t limit = (li == t->cur_line) ? t->cur_col : l->len + 1;
         size_t best = 0;
         int found = 0;
-        for (size_t i = 0; i + nlen <= l->len && i < limit; i++) {
-            if (memcmp(l->text + i, ed->search, nlen) == 0) { best = i; found = 1; }
+        size_t from = 0, ms, me;
+        while (line_find(ed, re, l, from, &ms, &me)) {
+            if (ms >= limit) break;
+            best = ms;
+            found = 1;
+            from = (me > ms) ? me : ms + 1;
+            if (from > l->len) break;
         }
         if (found) {
-            ed->cur_line = li;
-            ed->cur_col = best;
-            ed->want_col = utf8_byte_to_col(l, best);
+            editor_save_last_pos(t);
+            t->cur_line = li;
+            t->cur_col = best;
+            t->want_col = utf8_byte_to_col(l, best);
+            regex_free(re);
             editor_set_status(ed, "Found: %s", ed->search);
             return 1;
         }
         if (li == 0) break;
     }
-    editor_set_status(ed, "Not found: %s", ed->search);
+    regex_free(re);
+    editor_set_status(ed, "String not found");
     return 0;
 }
 
+/* Ctrl+L: takes the word at the cursor as the search string. Repeating
+ * the command appends the following word (Manual 2.8). */
 void editor_grab_word_as_search(Editor *ed)
 {
+    TextBuffer *t = editor_active(ed);
+    size_t l0, l1, c0, c1;
+
+    /* With a block active, the block text becomes the search string. */
+    if (editor_block_range(ed, &l0, &l1, &c0, &c1) && l0 == l1) {
+        Line *l = &t->buf.lines[l0];
+        size_t n = (c1 > c0) ? c1 - c0 : 0;
+        if (n >= sizeof(ed->search)) n = sizeof(ed->search) - 1;
+        memcpy(ed->search, l->text + c0, n);
+        ed->search[n] = 0;
+        ed->search_len = (int)n;
+        t->block_mode = BLOCK_NONE;
+        ed->grab_active = 0;
+        ed->paging = PAGING_SEARCH;
+        editor_set_status(ed, "Search: %s", ed->search);
+        return;
+    }
+
     Line *l = cur_line_ptr(ed);
-    size_t start = ed->cur_col, end = ed->cur_col;
-    if (start < l->len) {
-        int cp0;
-        utf8_decode(l->text, l->len, start, &cp0);
-        if (!is_word_cp(cp0) && start > 0) {
-            start = utf8_prev(l->text, l->len, start);
+    size_t start, end;
+    if (ed->grab_active && ed->grab_line == t->cur_line) {
+        /* Extend the previous grab with the next word. */
+        start = t->cur_col;
+        end = ed->grab_end;
+        while (end < l->len) {
+            int cp;
+            int n = utf8_decode(l->text, l->len, end, &cp);
+            if (is_word_cp(cp)) break;
+            end += (size_t)n;
         }
-    } else if (start > 0) {
-        start = utf8_prev(l->text, l->len, start);
+        while (end < l->len) {
+            int cp;
+            int n = utf8_decode(l->text, l->len, end, &cp);
+            if (!is_word_cp(cp)) break;
+            end += (size_t)n;
+        }
+    } else {
+        start = t->cur_col;
+        if (start >= l->len && start > 0) start = utf8_prev(l->text, l->len, start);
+        while (start > 0) {
+            size_t prev = utf8_prev(l->text, l->len, start);
+            int cp;
+            utf8_decode(l->text, l->len, prev, &cp);
+            if (!is_word_cp(cp)) break;
+            start = prev;
+        }
+        end = start;
+        while (end < l->len) {
+            int cp;
+            int n = utf8_decode(l->text, l->len, end, &cp);
+            if (!is_word_cp(cp)) break;
+            end += (size_t)n;
+        }
+        t->cur_col = start;
     }
-    while (start > 0) {
-        size_t prev = utf8_prev(l->text, l->len, start);
-        int cp;
-        utf8_decode(l->text, l->len, prev, &cp);
-        if (!is_word_cp(cp)) break;
-        start = prev;
-    }
-    end = start;
-    while (end < l->len) {
-        int cp;
-        int n = utf8_decode(l->text, l->len, end, &cp);
-        if (!is_word_cp(cp)) break;
-        end += (size_t)n;
-    }
+
     if (end > start) {
         size_t n = end - start;
         if (n >= sizeof(ed->search)) n = sizeof(ed->search) - 1;
         memcpy(ed->search, l->text + start, n);
         ed->search[n] = 0;
         ed->search_len = (int)n;
+        ed->grab_active = 1;
+        ed->grab_line = t->cur_line;
+        ed->grab_end = end;
+        ed->paging = PAGING_SEARCH;
         editor_set_status(ed, "Search: %s", ed->search);
+    } else {
+        editor_set_status(ed, "No word at the cursor");
+    }
+}
+
+void editor_cycle_paging(Editor *ed)
+{
+    ed->paging = (PagingMode)((ed->paging + 1) % 3);
+    editor_set_status(ed, "Paging mode: %s",
+                      ed->paging == PAGING_SEARCH ? "S (search)" :
+                      ed->paging == PAGING_PAGE ? "P (paging)" : "C (title search)");
+}
+
+/* Title search: moves to the next/previous line that starts with the
+ * title string (Manual 4.1). */
+int editor_title_search(Editor *ed, int back)
+{
+    TextBuffer *t = editor_active(ed);
+    if (ed->title_len == 0) { editor_set_status(ed, "No title string"); return 0; }
+    size_t n = (size_t)ed->title_len;
+
+    if (back) {
+        for (size_t li = t->cur_line; li-- > 0;) {
+            Line *l = &t->buf.lines[li];
+            if (l->len >= n && memcmp(l->text, ed->title, n) == 0) {
+                editor_save_last_pos(t);
+                t->cur_line = li;
+                t->cur_col = 0;
+                t->want_col = 0;
+                return 1;
+            }
+        }
+    } else {
+        for (size_t li = t->cur_line + 1; li < t->buf.count; li++) {
+            Line *l = &t->buf.lines[li];
+            if (l->len >= n && memcmp(l->text, ed->title, n) == 0) {
+                editor_save_last_pos(t);
+                t->cur_line = li;
+                t->cur_col = 0;
+                t->want_col = 0;
+                return 1;
+            }
+        }
+    }
+    editor_set_status(ed, "Title not found");
+    return 0;
+}
+
+/* ---------------- Replace ---------------- */
+
+int editor_replace(Editor *ed, int scope, ReplaceConfirmFn confirm_cb, void *ctx)
+{
+    TextBuffer *t = editor_active(ed);
+    if (ed->search_len == 0) { editor_set_status(ed, "No search string"); return 0; }
+    if (t->readonly) { editor_set_status(ed, "Read only"); return 0; }
+
+    Regex *re = make_regex(ed);
+    if (ed->search_regex && !re) {
+        editor_set_status(ed, "Bad regular expression: %s", ed->search);
+        return 0;
+    }
+
+    size_t first = 0, last = t->buf.count ? t->buf.count - 1 : 0;
+    size_t bc0 = 0, bc1 = 0;
+    BlockMode bm = BLOCK_NONE;
+    if (scope == 2) {
+        size_t l0, l1, c0, c1;
+        if (!editor_block_range(ed, &l0, &l1, &c0, &c1)) {
+            regex_free(re);
+            editor_set_status(ed, "No block");
+            return 0;
+        }
+        bm = block_effective_mode(t);
+        first = l0; last = l1; bc0 = c0; bc1 = c1;
+    } else if (scope == 1) {
+        first = t->cur_line;
+    }
+
+    int count = 0;
+    int aborted = 0;
+    for (size_t li = first; li <= last && li < t->buf.count && !aborted; li++) {
+        Line *l = &t->buf.lines[li];
+        size_t from = 0;
+        if (scope == 1 && li == t->cur_line) from = t->cur_col;
+        if (scope == 2) {
+            if (bm == BLOCK_CHAR && li == first) from = bc0;
+            else if (bm == BLOCK_RECT) from = utf8_col_to_byte(l, bc0);
+        }
+        for (;;) {
+            size_t ms, me;
+            if (!line_find(ed, re, l, from, &ms, &me)) break;
+
+            /* Respect the right-hand bound of a character/rect block. */
+            if (scope == 2) {
+                size_t limit = l->len;
+                if (bm == BLOCK_CHAR && li == last) limit = bc1;
+                else if (bm == BLOCK_RECT) limit = utf8_col_to_byte(l, bc1);
+                if (me > limit) break;
+            }
+
+            char rep[SEARCH_MAX * 4];
+            size_t replen;
+            if (ed->search_regex) {
+                RegexMatch m;
+                if (!regex_match_at(re, l->text, l->len, ms, &m)) break;
+                replen = regex_expand(ed->replace, (size_t)ed->replace_len,
+                                      l->text, &m, rep, sizeof(rep));
+            } else {
+                replen = (size_t)ed->replace_len;
+                if (replen > sizeof(rep)) replen = sizeof(rep);
+                memcpy(rep, ed->replace, replen);
+            }
+
+            if (confirm_cb) {
+                /* Show the hit before asking. */
+                t->cur_line = li;
+                t->cur_col = ms;
+                t->want_col = utf8_byte_to_col(l, ms);
+                int answer = confirm_cb(ed, ctx);
+                l = &t->buf.lines[li]; /* the callback may redraw only */
+                if (answer < 0) { aborted = 1; break; }
+                if (answer == 0) {
+                    from = (me > ms) ? me : ms + 1;
+                    if (from > l->len) break;
+                    continue;
+                }
+            }
+
+            size_t old_len = l->len;
+            line_delete_bytes(l, ms, me - ms);
+            line_insert_bytes(l, ms, rep, replen);
+            count++;
+            t->modified = 1;
+            from = ms + replen;
+            if (me == ms) {
+                /* A pattern that matched nothing has to be stepped past,
+                 * or the insertion would keep growing the line and the
+                 * scan would never reach its end. */
+                if (ms >= old_len) break;
+                from = utf8_next(l->text, l->len, from);
+            }
+            if (from > l->len) break;
+        }
+    }
+
+    regex_free(re);
+    t->block_mode = BLOCK_NONE;
+    if (count > 0) {
+        t->cur_line = (first < t->buf.count) ? first : t->buf.count - 1;
+        if (t->cur_col > t->buf.lines[t->cur_line].len)
+            t->cur_col = t->buf.lines[t->cur_line].len;
+    }
+    editor_set_status(ed, "Replaced %d occurrence(s)%s", count,
+                      aborted ? " (aborted)" : "");
+    return count;
+}
+
+/* ---------------- Non-interactive command dispatch ---------------- */
+
+int editor_exec(Editor *ed, Command cmd, int arg)
+{
+    switch (cmd) {
+    case CMD_LEFT:            editor_move_left(ed); return 1;
+    case CMD_RIGHT:           editor_move_right(ed); return 1;
+    case CMD_UP:              editor_move_up(ed); return 1;
+    case CMD_DOWN:            editor_move_down(ed); return 1;
+    case CMD_WORD_LEFT:       editor_move_word_left(ed); return 1;
+    case CMD_WORD_RIGHT:      editor_move_word_right(ed); return 1;
+    case CMD_LINE_START:      editor_move_line_start(ed); return 1;
+    case CMD_LINE_END:        editor_move_line_end(ed); return 1;
+    case CMD_FILE_TOP:        editor_move_buffer_start(ed); return 1;
+    case CMD_FILE_END:        editor_move_buffer_end(ed); return 1;
+    case CMD_PAGE_UP:         editor_move_page_up(ed, arg); return 1;
+    case CMD_PAGE_DOWN:       editor_move_page_down(ed, arg); return 1;
+    case CMD_ROLL_UP:         editor_roll(ed, -(arg ? arg : 1)); return 1;
+    case CMD_ROLL_DOWN:       editor_roll(ed, arg ? arg : 1); return 1;
+    case CMD_GOTO_LINE:       editor_goto_line(ed, (size_t)(arg > 0 ? arg - 1 : 0)); return 1;
+    /* `arg` is the pane height / width, which only the renderer knows. */
+    case CMD_SCREEN_TOP:      editor_goto_line(ed, editor_active(ed)->top_line); return 1;
+    case CMD_SCREEN_BOTTOM: {
+        TextBuffer *t = editor_active(ed);
+        editor_goto_line(ed, t->top_line + (size_t)(arg > 0 ? arg - 1 : 0));
+        return 1;
+    }
+    case CMD_SCREEN_LEFT: {
+        TextBuffer *t = editor_active(ed);
+        t->cur_col = utf8_col_to_byte(&t->buf.lines[t->cur_line], t->left_col);
+        t->want_col = t->left_col;
+        return 1;
+    }
+    case CMD_SCREEN_RIGHT: {
+        TextBuffer *t = editor_active(ed);
+        size_t col = t->left_col + (size_t)(arg > 0 ? arg - 1 : 0);
+        t->cur_col = utf8_col_to_byte(&t->buf.lines[t->cur_line], col);
+        t->want_col = utf8_byte_to_col(&t->buf.lines[t->cur_line], t->cur_col);
+        return 1;
+    }
+    case CMD_LAST_POS:        editor_goto_last_pos(ed); return 1;
+    case CMD_MATCH_BRACKET:   editor_match_bracket(ed); return 1;
+
+    case CMD_RETURN:          editor_insert_newline(ed, 0); return 1;
+    case CMD_INSERT_LINE:     editor_insert_newline(ed, 1); return 1;
+    case CMD_TAB:             editor_insert_codepoint(ed, '\t'); return 1;
+    case CMD_INSERT_MODE:     ed->insert_mode = !ed->insert_mode; return 1;
+    case CMD_BACKSPACE:       editor_backspace(ed); return 1;
+    case CMD_DELETE:          editor_delete_forward(ed); return 1;
+    case CMD_DEL_WORD_LEFT:   editor_delete_word_backward(ed); return 1;
+    case CMD_DEL_WORD_RIGHT:  editor_delete_word_forward(ed); return 1;
+    case CMD_DEL_TO_LINE_START: editor_delete_to_line_start(ed); return 1;
+    case CMD_DEL_TO_LINE_END: editor_delete_to_line_end(ed); return 1;
+    case CMD_UNDO_CHAR:       editor_undo_char(ed); return 1;
+    case CMD_CASE_CONVERT:    editor_case_convert(ed); return 1;
+    case CMD_ZENHAN:          editor_zenhan_convert(ed); return 1;
+    case CMD_TRIM_TRAILING:   editor_trim_trailing(ed); return 1;
+    case CMD_DUP_LINE:        editor_dup_line(ed); return 1;
+
+    case CMD_BLOCK:           editor_toggle_block(ed, BLOCK_LINE); return 1;
+    case CMD_BLOCK_RECT:      editor_toggle_block(ed, BLOCK_RECT); return 1;
+    case CMD_CUT:             editor_cut(ed); return 1;
+    case CMD_UNCUT:           editor_uncut(ed); return 1;
+    case CMD_COPY:            editor_copy_to_register(ed); return 1;
+    case CMD_PASTE:           editor_paste_register(ed); return 1;
+    case CMD_CLEAR_STACK:     editor_clear_stack(ed); return 1;
+    case CMD_BLOCK_JUMP:      editor_block_jump(ed); return 1;
+
+    /* Ctrl+C / Ctrl+R do whatever the paging mode says (Manual 2.8):
+     * search, plain paging, or title search. `arg` carries the page
+     * height for the paging case. */
+    case CMD_SEARCH_FWD:
+        if (ed->paging == PAGING_PAGE) editor_move_page_down(ed, arg);
+        else if (ed->paging == PAGING_TITLE) editor_title_search(ed, 0);
+        else editor_search_forward(ed);
+        return 1;
+    case CMD_SEARCH_BACK:
+        if (ed->paging == PAGING_PAGE) editor_move_page_up(ed, arg);
+        else if (ed->paging == PAGING_TITLE) editor_title_search(ed, 1);
+        else editor_search_backward(ed);
+        return 1;
+    case CMD_GRAB_WORD:       editor_grab_word_as_search(ed); return 1;
+    case CMD_PAGING_MODE:     editor_cycle_paging(ed); return 1;
+
+    case CMD_MARK_SET:        editor_set_mark(ed, arg); return 1;
+    case CMD_MARK_JUMP:       editor_jump_mark(ed, arg); return 1;
+
+    case CMD_WINDOW_SWITCH:   editor_switch_window(ed); return 1;
+    case CMD_TEXT_SWITCH:     editor_switch_text(ed, arg > 0 ? arg - 1 : -1); return 1;
+    case CMD_SPLIT_MODE:      editor_cycle_split(ed); return 1;
+    case CMD_READONLY_TOGGLE: {
+        TextBuffer *t = editor_active(ed);
+        t->readonly = !t->readonly;
+        editor_set_status(ed, t->readonly ? "Read only" : "Read/write");
+        return 1;
+    }
+    default:
+        return 0;
     }
 }

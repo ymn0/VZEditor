@@ -1,0 +1,531 @@
+/*
+ * test_core.c - self-tests for the parts of the editor that do not
+ * touch Win32: the text buffer, UTF-8 handling, the regular-expression
+ * engine, rectangular blocks and replace.
+ *
+ * These run natively wherever a C compiler is available, which is how
+ * the logic gets exercised for real when no Windows machine is at hand:
+ *
+ *     cc -std=c11 -Wall -Wextra -I../src test_core.c \
+ *        ../src/editor.c ../src/regex.c ../src/strutil.c -o test_core
+ *     ./test_core
+ *
+ * Or through CMake: -DVZWIN_BUILD_TESTS=ON, then ctest.
+ */
+#include "editor.h"
+#include "regex.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+static int g_fail;
+static int g_checks;
+
+static void ok(int cond, const char *what)
+{
+    g_checks++;
+    if (!cond) {
+        printf("  FAIL: %s\n", what);
+        g_fail++;
+    }
+}
+
+static void ok_str(const char *got, const char *want, const char *what)
+{
+    g_checks++;
+    if (strcmp(got, want) != 0) {
+        printf("  FAIL: %s\n        got  \"%s\"\n        want \"%s\"\n",
+               what, got, want);
+        g_fail++;
+    }
+}
+
+static void ok_int(long got, long want, const char *what)
+{
+    g_checks++;
+    if (got != want) {
+        printf("  FAIL: %s (got %ld, want %ld)\n", what, got, want);
+        g_fail++;
+    }
+}
+
+/* Renders the active buffer as one '\n'-joined string. */
+static void dump(Editor *ed, char *out, size_t outsz)
+{
+    TextBuffer *t = editor_active(ed);
+    size_t o = 0;
+    out[0] = 0;
+    for (size_t i = 0; i < t->buf.count; i++) {
+        Line *l = &t->buf.lines[i];
+        if (i && o + 1 < outsz) out[o++] = '\n';
+        size_t n = l->len;
+        if (o + n >= outsz) n = outsz - o - 1;
+        memcpy(out + o, l->text, n);
+        o += n;
+    }
+    out[o] = 0;
+}
+
+static void load_lines(Editor *ed, const char *const *lines, int n)
+{
+    TextBuffer *t = editor_active(ed);
+    larr_free(&t->buf);
+    larr_init(&t->buf);
+    for (int i = 0; i < n; i++)
+        larr_insert(&t->buf, t->buf.count, lines[i], strlen(lines[i]));
+    if (t->buf.count == 0) larr_insert(&t->buf, 0, NULL, 0);
+    t->cur_line = t->cur_col = t->top_line = t->left_col = t->want_col = 0;
+    t->block_mode = BLOCK_NONE;
+}
+
+/* ---------------- regex ---------------- */
+
+static int re_find(const char *pat, const char *subject, int icase,
+                   size_t *ms, size_t *me)
+{
+    Regex *re = regex_compile(pat, strlen(pat), icase);
+    if (!re) return -1;
+    RegexMatch m;
+    int r = regex_search(re, subject, strlen(subject), 0, &m);
+    if (r) { *ms = m.start[0]; *me = m.end[0]; }
+    regex_free(re);
+    return r;
+}
+
+static void test_regex(void)
+{
+    printf("regex\n");
+    size_t s, e;
+
+    ok(re_find("abc", "xxabcyy", 0, &s, &e) == 1 && s == 2 && e == 5, "literal");
+    ok(re_find("a.c", "xxabcyy", 0, &s, &e) == 1 && s == 2 && e == 5, "dot");
+    ok(re_find("ab*c", "xxac", 0, &s, &e) == 1 && s == 2 && e == 4, "star, zero times");
+    ok(re_find("ab*c", "xxabbbc", 0, &s, &e) == 1 && s == 2 && e == 7, "star, many");
+    ok(re_find("ab+c", "xxac", 0, &s, &e) == 0, "plus needs one");
+    ok(re_find("ab+c", "xxabbc", 0, &s, &e) == 1 && e == 6, "plus");
+    ok(re_find("ab?c", "xxac", 0, &s, &e) == 1 && e == 4, "question, absent");
+    ok(re_find("ab?c", "xxabc", 0, &s, &e) == 1 && e == 5, "question, present");
+
+    ok(re_find("[0-9]+", "abc123def", 0, &s, &e) == 1 && s == 3 && e == 6, "class range");
+    ok(re_find("[^0-9]+", "123abc", 0, &s, &e) == 1 && s == 3 && e == 6, "negated class");
+    ok(re_find("\\d+", "ab42", 0, &s, &e) == 1 && s == 2 && e == 4, "\\d");
+    ok(re_find("\\s", "ab cd", 0, &s, &e) == 1 && s == 2, "\\s");
+
+    ok(re_find("^abc", "abcdef", 0, &s, &e) == 1 && s == 0, "caret matches at start");
+    ok(re_find("^bc", "abcdef", 0, &s, &e) == 0, "caret does not match mid-line");
+    ok(re_find("def$", "abcdef", 0, &s, &e) == 1 && e == 6, "dollar");
+    ok(re_find("abc$", "abcdef", 0, &s, &e) == 0, "dollar must be at the end");
+
+    ok(re_find("cat|dog", "a dog here", 0, &s, &e) == 1 && s == 2 && e == 5, "alternation");
+    ok(re_find("(ab)+", "xababy", 0, &s, &e) == 1 && s == 1 && e == 5, "group with +");
+
+    ok(re_find("ABC", "xxabc", 1, &s, &e) == 1, "ignore case");
+    ok(re_find("ABC", "xxabc", 0, &s, &e) == 0, "case sensitive by default");
+
+    /* A quantified expression that can match nothing must terminate. */
+    ok(re_find("(a*)*b", "aaab", 0, &s, &e) == 1 && e == 4, "nullable star terminates");
+    ok(re_find("x*", "abc", 0, &s, &e) == 1 && s == 0 && e == 0, "empty match at start");
+
+    /* Japanese text, matched by codepoint. */
+    ok(re_find("日本", "これは日本語です", 0, &s, &e) == 1 && s == 9 && e == 15,
+       "multibyte literal");
+    ok(re_find("[あ-ん]+", "abcあいうdef", 0, &s, &e) == 1 && e - s == 9,
+       "multibyte class range");
+
+    const char *bad1 = "(unclosed";
+    const char *bad2 = "[unclosed";
+    ok(regex_compile(bad1, strlen(bad1), 0) == NULL, "unbalanced paren rejected");
+    ok(regex_compile(bad2, strlen(bad2), 0) == NULL, "unbalanced bracket rejected");
+
+    /* Tagged replacement. */
+    const char *pat = "(\\w+)=(\\w+)";
+    const char *tmpl = "\\2:\\1";
+    Regex *re = regex_compile(pat, strlen(pat), 0);
+    ok(re != NULL, "compile tagged pattern");
+    if (re) {
+        const char *subj = "key=value";
+        RegexMatch m;
+        ok(regex_search(re, subj, strlen(subj), 0, &m) == 1, "tagged match");
+        char out[64];
+        size_t n = regex_expand(tmpl, strlen(tmpl), subj, &m, out, sizeof(out) - 1);
+        out[n] = 0;
+        ok_str(out, "value:key", "tag expansion");
+        regex_free(re);
+    }
+}
+
+/* ---------------- UTF-8 and widths ---------------- */
+
+static void test_utf8(void)
+{
+    printf("utf8\n");
+    Line l;
+    line_init(&l);
+    const char *s = "aあbい";   /* 1 + 2 + 1 + 2 = 6 display columns */
+    line_set(&l, s, strlen(s));
+
+    ok_int((long)line_display_width(&l), 6, "display width of mixed text");
+    ok_int((long)utf8_byte_to_col(&l, 0), 0, "byte 0 is column 0");
+    ok_int((long)utf8_byte_to_col(&l, 1), 1, "after 'a'");
+    ok_int((long)utf8_byte_to_col(&l, 4), 3, "after wide char");
+    ok_int((long)utf8_col_to_byte(&l, 3), 4, "column 3 back to byte 4");
+
+    /* A column landing inside a wide character rounds down to its start. */
+    ok_int((long)utf8_col_to_byte(&l, 2), 1, "mid-wide column rounds down");
+
+    /* Round-trip every character boundary. */
+    for (size_t p = 0; p <= l.len; p = utf8_next(l.text, l.len, p)) {
+        size_t col = utf8_byte_to_col(&l, p);
+        ok_int((long)utf8_col_to_byte(&l, col), (long)p, "col/byte round trip");
+        if (p == l.len) break;
+    }
+
+    ok_int(codepoint_display_width('a'), 1, "ascii is one column");
+    ok_int(codepoint_display_width(0x3042), 2, "hiragana is two columns");
+
+    ok_int(cp_to_halfwidth(0xFF21), 'A', "fullwidth A to halfwidth");
+    ok_int(cp_to_fullwidth('A'), 0xFF21, "halfwidth A to fullwidth");
+    ok_int(cp_to_halfwidth(0x3000), ' ', "ideographic space to space");
+    ok_int(cp_to_halfwidth(0x3042), 0x3042, "hiragana is left alone");
+
+    line_free(&l);
+}
+
+/* ---------------- buffer editing ---------------- */
+
+static void test_editing(void)
+{
+    printf("editing\n");
+    Editor ed;
+    editor_init(&ed);
+    char buf[512];
+
+    const char *src[] = { "hello world", "second line" };
+    load_lines(&ed, src, 2);
+
+    /* Insert. */
+    editor_move_line_end(&ed);
+    editor_insert_codepoint(&ed, '!');
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "hello world!\nsecond line", "insert at end of line");
+
+    /* Split and join. */
+    editor_move_line_start(&ed);
+    editor_insert_newline(&ed, 0);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "\nhello world!\nsecond line", "split at line start");
+    editor_backspace(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "hello world!\nsecond line", "backspace joins lines back");
+
+    /* Word deletion. */
+    load_lines(&ed, src, 2);
+    editor_move_line_end(&ed);
+    editor_delete_word_backward(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "hello \nsecond line", "delete word backward");
+
+    /* Ctrl+U restores deleted characters. Deleting a word backwards
+     * pushes its characters last-to-first, so popping them types the
+     * word back in its original order. */
+    editor_undo_char(&ed);
+    editor_undo_char(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "hello wo\nsecond line", "undo retypes the word in order");
+
+    /* Line cut and uncut. */
+    load_lines(&ed, src, 2);
+    editor_cut(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "second line", "cut the cursor line");
+    editor_uncut(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "hello world\nsecond line", "uncut restores it");
+
+    /* Multibyte editing. */
+    const char *jp[] = { "日本語テキスト" };
+    load_lines(&ed, jp, 1);
+    editor_move_right(&ed);
+    ok_int((long)editor_active(&ed)->cur_col, 3, "right moves a whole character");
+    editor_delete_forward(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "日語テキスト", "delete a multibyte character");
+
+    editor_free(&ed);
+}
+
+/* ---------------- rectangular blocks ---------------- */
+
+static void test_rect_block(void)
+{
+    printf("rectangular block\n");
+    Editor ed;
+    editor_init(&ed);
+    char buf[512];
+
+    const char *src[] = { "abcdefgh", "ijklmnop", "qrstuvwx" };
+
+    /* Mark a rectangle from (line 0, col 2) to (line 2, col 5): the
+     * three characters in columns 2, 3 and 4 of every line. */
+    load_lines(&ed, src, 3);
+    TextBuffer *t = editor_active(&ed);
+    t->cur_col = 2;
+    editor_toggle_block(&ed, BLOCK_RECT);
+    t->cur_line = 2;
+    t->cur_col = 5;
+    editor_cut(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "abfgh\nijnop\nqrvwx", "rectangular cut removes the columns");
+
+    /* Put it back at column 0, one register line per buffer line. */
+    t = editor_active(&ed);
+    t->cur_line = 0;
+    t->cur_col = 0;
+    editor_uncut(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "cdeabfgh\nklmijnop\nstuqrvwx", "rectangular insert at the cursor");
+
+    /* Columns 0..3 of three ragged lines; the middle one is shorter
+     * than the rectangle, so it contributes only what it has. */
+    const char *ragged[] = { "long line here", "ab", "another long one" };
+    load_lines(&ed, ragged, 3);
+    t = editor_active(&ed);
+    t->cur_col = 0;
+    editor_toggle_block(&ed, BLOCK_RECT);
+    t->cur_line = 2;
+    t->cur_col = 4;
+    editor_copy_to_register(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "long line here\nab\nanother long one", "copy leaves the text alone");
+
+    /* Paste it starting one line down. The last register line lands
+     * past the end of the buffer, so a line is created and padded out
+     * to the target column with blanks (Manual 4.6). */
+    t = editor_active(&ed);
+    t->cur_line = 1;
+    t->cur_col = 2;   /* "ab" is exactly 2 columns wide */
+    editor_paste_register(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf,
+           "long line here\nablong\nanabother long one\n  anot",
+           "short and missing lines are padded to the target column");
+
+    editor_free(&ed);
+}
+
+/* ---------------- line and character blocks ---------------- */
+
+static void test_blocks(void)
+{
+    printf("line and character blocks\n");
+    Editor ed;
+    editor_init(&ed);
+    char buf[512];
+    const char *src[] = { "one", "two", "three", "four" };
+
+    /* A block whose cursor stays on the anchor column is a line block. */
+    load_lines(&ed, src, 4);
+    TextBuffer *t = editor_active(&ed);
+    editor_toggle_block(&ed, BLOCK_LINE);
+    t->cur_line = 2;
+    editor_cut(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "four", "line block cuts whole lines");
+
+    /* Moving off the anchor column makes it a character block. */
+    load_lines(&ed, src, 4);
+    t = editor_active(&ed);
+    t->cur_col = 1;
+    editor_toggle_block(&ed, BLOCK_LINE);
+    t->cur_line = 1;
+    t->cur_col = 2;
+    editor_cut(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "oo\nthree\nfour", "character block spans the two lines");
+
+    editor_free(&ed);
+}
+
+/* ---------------- search and replace ---------------- */
+
+static void test_search_replace(void)
+{
+    printf("search and replace\n");
+    Editor ed;
+    editor_init(&ed);
+    char buf[512];
+
+    const char *src[] = { "foo bar foo", "baz foo qux", "no match here" };
+
+    /* Forward and backward literal search. */
+    load_lines(&ed, src, 3);
+    editor_set_search(&ed, "foo");
+    ok(editor_search_forward(&ed) == 1, "search finds the second hit on line 1");
+    ok_int((long)editor_active(&ed)->cur_line, 0, "still on line 0");
+    ok_int((long)editor_active(&ed)->cur_col, 8, "at the second 'foo'");
+    ok(editor_search_forward(&ed) == 1, "search moves to line 1");
+    ok_int((long)editor_active(&ed)->cur_line, 1, "found on line 1");
+    ok(editor_search_forward(&ed) == 0, "no more hits");
+    ok(editor_search_backward(&ed) == 1, "backward search finds one");
+
+    /* Replace everything. */
+    load_lines(&ed, src, 3);
+    editor_set_search(&ed, "foo");
+    snprintf(ed.replace, sizeof(ed.replace), "%s", "XX");
+    ed.replace_len = 2;
+    ok_int(editor_replace(&ed, 0, NULL, NULL), 3, "replaced three occurrences");
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "XX bar XX\nbaz XX qux\nno match here", "replace all");
+
+    /* Replace inside a line block only. */
+    load_lines(&ed, src, 3);
+    TextBuffer *t = editor_active(&ed);
+    editor_toggle_block(&ed, BLOCK_LINE);
+    t->cur_line = 0;               /* block covers line 0 alone */
+    editor_set_search(&ed, "foo");
+    snprintf(ed.replace, sizeof(ed.replace), "%s", "YY");
+    ed.replace_len = 2;
+    ok_int(editor_replace(&ed, 2, NULL, NULL), 2, "two hits inside the block");
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "YY bar YY\nbaz foo qux\nno match here", "block-scoped replace");
+
+    /* Regex replace with a tag reference. */
+    const char *cfg[] = { "name=alice", "name=bob" };
+    load_lines(&ed, cfg, 2);
+    ed.search_regex = 1;
+    editor_set_search(&ed, "(\\w+)=(\\w+)");
+    snprintf(ed.replace, sizeof(ed.replace), "%s", "\\2 is \\1");
+    ed.replace_len = (int)strlen(ed.replace);
+    ok_int(editor_replace(&ed, 0, NULL, NULL), 2, "regex replaced both lines");
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "alice is name\nbob is name", "tagged regex replacement");
+    ed.search_regex = 0;
+
+    /* A replacement that can match empty must not loop forever. */
+    const char *plain[] = { "abc" };
+    load_lines(&ed, plain, 1);
+    ed.search_regex = 1;
+    editor_set_search(&ed, "x*");
+    snprintf(ed.replace, sizeof(ed.replace), "%s", "-");
+    ed.replace_len = 1;
+    int n = editor_replace(&ed, 0, NULL, NULL);
+    ok(n > 0 && n < 100, "empty-matching replace terminates");
+    ed.search_regex = 0;
+
+    editor_free(&ed);
+}
+
+/* ---------------- multi-file ---------------- */
+
+static void test_multifile(void)
+{
+    printf("multi-file\n");
+    Editor ed;
+    editor_init(&ed);
+
+    ok_int(editor_text_count(&ed), 1, "starts with one text");
+    int a = editor_alloc_text(&ed);
+    int b = editor_alloc_text(&ed);
+    ok(a > 0 && b > 0 && a != b, "allocated two more slots");
+    ok_int(editor_text_count(&ed), 3, "three texts open");
+
+    ed.active = 0;
+    ed.other = a;
+    editor_switch_window(&ed);
+    ok_int(ed.active, a, "window switch swaps front and back");
+    ok_int(ed.other, 0, "the old front is now the back");
+
+    ed.split = SPLIT_NONE;
+    editor_cycle_split(&ed);
+    ok_int(ed.split, SPLIT_H, "first split is horizontal");
+    editor_cycle_split(&ed);
+    ok_int(ed.split, SPLIT_V, "then vertical");
+    editor_cycle_split(&ed);
+    ok_int(ed.split, SPLIT_NONE, "then back to full screen");
+
+    editor_close_active(&ed);
+    ok_int(editor_text_count(&ed), 2, "closing drops one text");
+
+    /* Closing the last text leaves an empty buffer, not nothing. */
+    editor_close_active(&ed);
+    editor_close_active(&ed);
+    ok_int(editor_text_count(&ed), 1, "an empty text remains");
+    ok(editor_active(&ed)->buf.count == 1, "with a single empty line");
+
+    editor_free(&ed);
+}
+
+/* ---------------- marks and misc ---------------- */
+
+static void test_marks_and_misc(void)
+{
+    printf("marks and conversions\n");
+    Editor ed;
+    editor_init(&ed);
+    char buf[512];
+    const char *src[] = { "alpha", "beta", "gamma", "delta" };
+
+    load_lines(&ed, src, 4);
+    TextBuffer *t = editor_active(&ed);
+    t->cur_line = 2;
+    t->cur_col = 3;
+    editor_set_mark(&ed, 1);
+    t->cur_line = 0;
+    t->cur_col = 0;
+    editor_jump_mark(&ed, 1);
+    ok_int((long)editor_active(&ed)->cur_line, 2, "jumped back to the mark");
+    ok_int((long)editor_active(&ed)->cur_col, 3, "and to its column");
+
+    /* Ctrl+Q P returns to where the last jump started. */
+    editor_goto_last_pos(&ed);
+    ok_int((long)editor_active(&ed)->cur_line, 0, "previous position restored");
+
+    /* Bracket matching. */
+    const char *code[] = { "if (a == (b + c)) return;" };
+    load_lines(&ed, code, 1);
+    t = editor_active(&ed);
+    t->cur_col = 3;   /* the first '(' */
+    editor_match_bracket(&ed);
+    ok_int((long)editor_active(&ed)->cur_col, 16, "matched the closing paren");
+
+    /* Trailing whitespace. */
+    const char *ws[] = { "text   \t " };
+    load_lines(&ed, ws, 1);
+    editor_trim_trailing(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "text", "trailing spaces and tabs removed");
+
+    /* Fullwidth / halfwidth conversion over a line. */
+    const char *fw[] = { "ＡＢＣ" };
+    load_lines(&ed, fw, 1);
+    editor_zenhan_convert(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "ABC", "fullwidth converted to halfwidth");
+
+    /* Case conversion over a line block. */
+    const char *mixed[] = { "Hello" };
+    load_lines(&ed, mixed, 1);
+    t = editor_active(&ed);
+    editor_toggle_block(&ed, BLOCK_LINE);
+    editor_case_convert(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "hELLO", "case toggled across the block");
+
+    editor_free(&ed);
+}
+
+int main(void)
+{
+    test_regex();
+    test_utf8();
+    test_editing();
+    test_blocks();
+    test_rect_block();
+    test_search_replace();
+    test_multifile();
+    test_marks_and_misc();
+
+    printf("\n%d checks, %d failure(s)\n", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+}

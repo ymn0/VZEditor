@@ -1,14 +1,36 @@
 /*
  * main.c - entry point for the native Windows VZ Editor port.
  *
- * Usage: vzwin.exe [file]
+ * Usage: vzwin.exe [-r] [-x] [file ...]
+ *   -r  open the files read only
+ *   -x  treat search strings as regular expressions
+ *   -i  ignore case when searching
+ *
+ * VZ can hold several files at once (Manual 2.6); listing more than one
+ * on the command line opens them all, with the first one in front.
  */
 #include "editor.h"
 #include "screen.h"
 #include "input.h"
+#include "encoding.h"
 
 #include <windows.h>
 #include <stdio.h>
+#include <string.h>
+
+static void open_one(Editor *ed, const char *path, int readonly, int first)
+{
+    int slot = first ? ed->active : editor_alloc_text(ed);
+    if (slot < 0) return;
+    ed->active = slot;
+    if (editor_load_file(ed, path) != 0) {
+        TextBuffer *t = editor_active(ed);
+        snprintf(t->filename, sizeof(t->filename), "%s", path);
+        t->has_filename = 1;
+        editor_set_status(ed, "New file: %s", path);
+    }
+    editor_active(ed)->readonly = readonly;
+}
 
 int main(int argc, char **argv)
 {
@@ -19,24 +41,39 @@ int main(int argc, char **argv)
     GetConsoleMode(hIn, &orig_in_mode);
     GetConsoleMode(hOut, &orig_out_mode);
 
-    /* Raw-ish input: no line buffering/echo, no Ctrl+C signal handling
-     * (VZ uses Ctrl+C for "search forward"), but keep window/resize
-     * events so the editor can react to console resizes. */
+    /* Raw input: no line buffering or echo, and no Ctrl+C signal - VZ
+     * binds Ctrl+C itself (Manual appendix #36). */
     SetConsoleMode(hIn, ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS);
     SetConsoleMode(hOut, orig_out_mode | ENABLE_PROCESSED_OUTPUT);
 
     Editor ed;
     editor_init(&ed);
 
-    if (argc > 1) {
-        if (editor_load_file(&ed, argv[1]) != 0) {
-            editor_new_buffer(&ed);
-            snprintf(ed.filename, sizeof(ed.filename), "%s", argv[1]);
-            ed.has_filename = 1;
-            editor_set_status(&ed, "New file: %s", argv[1]);
+    int readonly = 0;
+    int opened = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1]) {
+            for (const char *p = a + 1; *p; p++) {
+                if (*p == 'r') readonly = 1;
+                else if (*p == 'x') ed.search_regex = 1;
+                else if (*p == 'i') ed.search_icase = 1;
+            }
+            continue;
         }
+        open_one(&ed, a, readonly, opened == 0);
+        opened++;
+    }
+
+    if (opened == 0) {
+        editor_set_status(&ed, "F1 or ESC for the file menu, ESC Q to quit");
     } else {
-        editor_set_status(&ed, "ESC-O to open, ESC-S to save, ESC-Q to quit");
+        /* Leave the first file in front, as VZ does. */
+        ed.active = 0;
+        if (opened > 1) ed.other = 1;
+        TextBuffer *t = editor_active(&ed);
+        editor_set_status(&ed, "%d file(s) open  [%s]", opened,
+                          encoding_name(t->encoding));
     }
 
     screen_init();

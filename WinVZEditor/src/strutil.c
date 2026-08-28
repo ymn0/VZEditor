@@ -140,3 +140,21 @@ size_t utf8_byte_to_col(const Line *l, size_t byte_pos)
     }
     return w;
 }
+
+/* Fullwidth <-> halfwidth for the ASCII range, used by the 全角／半角変換
+ * command (Ctrl+K Z). Halfwidth katakana is deliberately left alone:
+ * round-tripping it needs voiced-mark composition, which is more than
+ * this command promises. */
+int cp_to_halfwidth(int cp)
+{
+    if (cp == 0x3000) return ' ';                    /* ideographic space */
+    if (cp >= 0xFF01 && cp <= 0xFF5E) return cp - 0xFF01 + '!';
+    return cp;
+}
+
+int cp_to_fullwidth(int cp)
+{
+    if (cp == ' ') return 0x3000;
+    if (cp >= '!' && cp <= '~') return cp - '!' + 0xFF01;
+    return cp;
+}

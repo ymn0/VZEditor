@@ -166,6 +166,7 @@ void editor_init(Editor *ed)
     ed->kill_stack_top = -1;
     ed->insert_mode = 1;
     ed->tab_width = 8;
+    strutil_set_tab_width(ed->tab_width);
     ed->paging = PAGING_PAGE;
 }
 
@@ -410,6 +411,8 @@ void editor_insert_newline(Editor *ed, int before_cursor)
 
 static void push_undo_cp(Editor *ed, int cp)
 {
+    /* ux (Manual 11.7): deletions are not kept for restoring. */
+    if (ed->no_kill_stack) return;
     if (ed->undo.count >= UNDO_STACK_MAX) {
         memmove(&ed->undo.cp[0], &ed->undo.cp[1], (UNDO_STACK_MAX - 1) * sizeof(int));
         ed->undo.count = UNDO_STACK_MAX - 1;
@@ -1047,6 +1050,11 @@ int text_block_range(TextBuffer *t, size_t *l0, size_t *l1,
 static void kill_push_take(Editor *ed, char *text, size_t len,
                            BlockMode mode, size_t rect_width)
 {
+    /* ux (Manual 11.7): cut text is discarded instead of stacked. */
+    if (ed->no_kill_stack) {
+        free(text);
+        return;
+    }
     if (ed->kill_stack_top + 1 >= KILL_STACK_MAX) {
         register_free(&ed->kill_stack[0]);
         memmove(&ed->kill_stack[0], &ed->kill_stack[1],

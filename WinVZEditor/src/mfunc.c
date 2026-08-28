@@ -320,6 +320,7 @@ static int basic_func(MacroVM *vm, int c, const char *s, size_t len, size_t *pos
         return 1;
     case '^':    /* Reset options */
         vm->silent = vm->nostack = vm->nomacro = 0;
+        vm->ed->no_kill_stack = 0;
         return 1;
     default:
         break;

@@ -247,8 +247,10 @@ static void render_pane(Editor *ed, TextBuffer *t, int x, int y, int w, int h,
             int cp;
             int n = utf8_decode(l->text, l->len, pos, &cp);
             if (n <= 0) break;
-            int cw = codepoint_display_width(cp);
-            if (cp == '\t') cw = 1; /* tabs are shown as a single cell */
+            /* A tab spans however many cells the next tab stop is away,
+             * so its width has to be measured from the column it starts
+             * at - the same rule the column arithmetic uses. */
+            int cw = display_width_at(cp, col);
             if (cw == 0) { pos += (size_t)n; continue; }
 
             if (col + (size_t)cw <= t->left_col) {
@@ -259,17 +261,22 @@ static void render_pane(Editor *ed, TextBuffer *t, int x, int y, int w, int h,
             WORD a = in_block(t, li, col, pos) ? g_attr_reverse : g_attr_normal;
 
             if (col < t->left_col) {
-                /* Straddles the left edge: show a blank in its place. */
-                put_cell(x + cell, y + r, ' ', a);
-                cell++;
+                /* Straddles the left edge: show the visible remainder as
+                 * blanks rather than half a character. */
+                int shown = (int)(col + (size_t)cw - t->left_col);
+                while (shown-- > 0 && cell < w) put_cell(x + cell++, y + r, ' ', a);
                 col += (size_t)cw;
                 pos += (size_t)n;
                 continue;
             }
             if (cell + cw > w) { put_cell(x + cell, y + r, ' ', a); cell++; break; }
 
-            put_cell(x + cell, y + r, cp == '\t' ? ' ' : cp, a);
-            if (cw == 2) put_cell(x + cell + 1, y + r, CELL_CONT, a);
+            if (cp == '\t') {
+                for (int k = 0; k < cw; k++) put_cell(x + cell + k, y + r, ' ', a);
+            } else {
+                put_cell(x + cell, y + r, cp, a);
+                if (cw == 2) put_cell(x + cell + 1, y + r, CELL_CONT, a);
+            }
             cell += cw;
             col += (size_t)cw;
             pos += (size_t)n;

@@ -10,6 +10,25 @@
  */
 #include "editor.h"
 
+/* Tab stops. A tab is not a fixed-width character: it advances to the
+ * next multiple of the tab column count (VZ's `ht` variable / `Ta`
+ * option), so its width depends on where it starts. Everything that
+ * measures a line has to walk it left to right for that reason. */
+static int g_tab_width = 8;
+
+void strutil_set_tab_width(int n)
+{
+    if (n > 0 && n <= 64) g_tab_width = n;
+}
+
+int strutil_tab_width(void) { return g_tab_width; }
+
+int display_width_at(int cp, size_t col)
+{
+    if (cp == '\t') return g_tab_width - (int)(col % (size_t)g_tab_width);
+    return codepoint_display_width(cp);
+}
+
 size_t utf8_next(const char *s, size_t len, size_t pos)
 {
     if (pos >= len) return len;
@@ -104,7 +123,7 @@ size_t line_display_width(const Line *l)
         int cp;
         int n = utf8_decode(l->text, l->len, pos, &cp);
         if (n <= 0) break;
-        w += (size_t)codepoint_display_width(cp);
+        w += (size_t)display_width_at(cp, w);
         pos += (size_t)n;
     }
     return w;
@@ -120,7 +139,7 @@ size_t utf8_col_to_byte(const Line *l, size_t col)
         int cp;
         int n = utf8_decode(l->text, l->len, pos, &cp);
         if (n <= 0) break;
-        size_t cw = (size_t)codepoint_display_width(cp);
+        size_t cw = (size_t)display_width_at(cp, w);
         if (w + cw > col) return pos;
         w += cw;
         pos += (size_t)n;
@@ -135,7 +154,7 @@ size_t utf8_byte_to_col(const Line *l, size_t byte_pos)
         int cp;
         int n = utf8_decode(l->text, l->len, pos, &cp);
         if (n <= 0) break;
-        w += (size_t)codepoint_display_width(cp);
+        w += (size_t)display_width_at(cp, w);
         pos += (size_t)n;
     }
     return w;

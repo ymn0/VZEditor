@@ -185,6 +185,31 @@ static void test_utf8(void)
     ok_int(codepoint_display_width('a'), 1, "ascii is one column");
     ok_int(codepoint_display_width(0x3042), 2, "hiragana is two columns");
 
+    /* Tabs advance to the next tab stop, so their width depends on the
+     * column they start at. The renderer and the column arithmetic have
+     * to agree on this or the cursor drifts on any line with a tab. */
+    strutil_set_tab_width(8);
+    ok_int(display_width_at('\t', 0), 8, "tab at column 0 spans a full stop");
+    ok_int(display_width_at('\t', 1), 7, "tab at column 1 reaches column 8");
+    ok_int(display_width_at('\t', 7), 1, "tab at column 7 is one cell");
+    ok_int(display_width_at('\t', 8), 8, "tab at a stop spans the next one");
+
+    Line tl;
+    line_init(&tl);
+    const char *ts = "a\tb";
+    line_set(&tl, ts, strlen(ts));
+    ok_int((long)line_display_width(&tl), 9, "\"a<TAB>b\" is 9 columns wide");
+    ok_int((long)utf8_byte_to_col(&tl, 1), 1, "column before the tab");
+    ok_int((long)utf8_byte_to_col(&tl, 2), 8, "the tab lands on column 8");
+    ok_int((long)utf8_col_to_byte(&tl, 8), 2, "column 8 is the byte after the tab");
+    /* Any column inside the tab resolves back to the tab itself. */
+    ok_int((long)utf8_col_to_byte(&tl, 4), 1, "a column inside the tab finds it");
+
+    strutil_set_tab_width(4);
+    ok_int((long)line_display_width(&tl), 5, "with ht=4 the same line is 5 wide");
+    strutil_set_tab_width(8);
+    line_free(&tl);
+
     ok_int(cp_to_halfwidth(0xFF21), 'A', "fullwidth A to halfwidth");
     ok_int(cp_to_fullwidth('A'), 0xFF21, "halfwidth A to fullwidth");
     ok_int(cp_to_halfwidth(0x3000), ' ', "ideographic space to space");
@@ -699,6 +724,62 @@ static void test_macro_commands(void)
     ok_int(mvm_number_from_cmd(CMD_CUT), 47, "cut maps back to #47");
 }
 
+/* Relative macro references resolve against the running macro. */
+static void test_macro_relative(void)
+{
+    printf("macro relative references\n");
+    editor_init(&g_med);
+    mvm_init(&g_mvm, &g_med);
+
+    /* Macro 20 appends "A" then calls the next macro (&>), which is 21;
+     * 21 appends "B" and calls 20-1 == 19 relatively, which appends "C". */
+    mvm_set_macro(&g_mvm, 19, "", "\"C\"");
+    mvm_set_macro(&g_mvm, 20, "", "\"A\" &>");
+    mvm_set_macro(&g_mvm, 21, "", "\"B\" &-2");
+
+    g_mvm.abort = 0;
+    g_mvm.ret = 0;
+    g_mvm.steps = 0;
+    mvm_call_macro(&g_mvm, 20);
+
+    char buf[256];
+    dump(&g_med, buf, sizeof(buf));
+    ok_str(buf, "ABC", "&> and &-n resolve against the running macro");
+
+    /* ux: with it set, deletions are neither stacked nor restorable. */
+    const char *src[] = { "one", "two" };
+    load_lines(&g_med, src, 2);
+    ev("ux=1");
+    g_checks++;
+    if (!g_med.no_kill_stack) {
+        printf("  FAIL: ux=1 did not reach the editor\n");
+        g_fail++;
+    }
+    editor_cut(&g_med);                 /* cuts "one" */
+    dump(&g_med, buf, sizeof(buf));
+    ok_str(buf, "two", "cut still removes the line");
+    editor_uncut(&g_med);               /* nothing was stacked */
+    dump(&g_med, buf, sizeof(buf));
+    ok_str(buf, "two", "ux kept the cut text off the stack");
+
+    /* With ux clear the cut/uncut round trip restores the text. */
+    ev("ux=0");
+    load_lines(&g_med, src, 2);
+    editor_cut(&g_med);                 /* cuts "one" */
+    dump(&g_med, buf, sizeof(buf));
+    ok_str(buf, "two", "cut removed the line");
+    editor_uncut(&g_med);
+    dump(&g_med, buf, sizeof(buf));
+    ok_str(buf, "one\ntwo", "with ux clear the text stack works again");
+
+    /* ht drives the shared tab width. */
+    ev("ht=4");
+    ok_int(strutil_tab_width(), 4, "ht sets the tab column count");
+    ev("ht=8");
+
+    editor_free(&g_med);
+}
+
 int main(void)
 {
     test_regex();
@@ -711,6 +792,7 @@ int main(void)
     test_marks_and_misc();
     test_macro_expr();
     test_macro_commands();
+    test_macro_relative();
 
     printf("\n%d checks, %d failure(s)\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

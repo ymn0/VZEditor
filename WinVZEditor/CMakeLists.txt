@@ -15,6 +15,7 @@ set(VZWIN_CORE_SOURCES
     src/mexpr.c
     src/mvar.c
     src/mcmd.c
+    src/minterp.c
 )
 
 set(VZWIN_WIN32_SOURCES
@@ -47,7 +48,7 @@ endif()
 
 if (VZWIN_BUILD_TESTS)
     enable_testing()
-    add_executable(test_core tests/test_core.c ${VZWIN_CORE_SOURCES})
+    add_executable(test_core tests/test_core.c tests/stubs.c ${VZWIN_CORE_SOURCES})
     target_include_directories(test_core PRIVATE src)
     if (NOT MSVC)
         target_compile_options(test_core PRIVATE -Wall -Wextra)

@@ -120,6 +120,9 @@ int mvm_sysfunc(MacroVM *vm, int c1, int c2, const char *s, size_t len,
 
 /* --- the interpreter (macro.c) --- */
 int mvm_run(MacroVM *vm, const char *src);
+/* Same, but records which macro number is running so that relative
+ * references (&+n, >-n, &>, ...) resolve against it. */
+int mvm_run_num(MacroVM *vm, const char *src, int macro_num);
 int mvm_call_macro(MacroVM *vm, int num);
 int mvm_command(MacroVM *vm, int cmdnum, int has_arg, short arg);
 /* Maps a VZ command number (Manual appendix A) to this port's Command. */

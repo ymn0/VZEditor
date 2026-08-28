@@ -87,7 +87,9 @@ int main(int argc, char **argv)
     screen_init();
 
     while (!ed.quit) {
-        screen_render(&ed);
+        /* ss (Manual 11.7): a macro can silence the screen while it
+         * works; &d or #? turns drawing back on. */
+        if (!mvm_get()->silent) screen_render(&ed);
         input_process(&ed);
     }
 

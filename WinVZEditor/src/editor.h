@@ -200,6 +200,7 @@ typedef struct {
     int quit;
     int insert_mode;   /* 1 = insert, 0 = overwrite */
     int tab_width;
+    int no_kill_stack; /* ux: do not keep deleted text (Manual 11.7) */
     int last_cmd;      /* for CMD_REPEAT (Ctrl+[) */
     int last_cmd_arg;
 } Editor;
@@ -325,6 +326,11 @@ size_t utf8_next(const char *s, size_t len, size_t pos);
 int utf8_decode(const char *s, size_t len, size_t pos, int *cp_out);
 int utf8_encode(int cp, char out[4]);
 int codepoint_display_width(int cp); /* 0, 1 or 2 columns */
+/* Width of a character starting at display column `col`. A tab advances
+ * to the next tab stop, so its width depends on where it starts. */
+int display_width_at(int cp, size_t col);
+void strutil_set_tab_width(int n);
+int strutil_tab_width(void);
 size_t utf8_col_to_byte(const Line *l, size_t col);
 size_t utf8_byte_to_col(const Line *l, size_t byte_pos);
 size_t line_display_width(const Line *l);

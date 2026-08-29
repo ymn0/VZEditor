@@ -166,6 +166,7 @@ void editor_init(Editor *ed)
     ed->kill_stack_top = -1;
     ed->insert_mode = 1;
     ed->tab_width = 8;
+    ed->backup = 1;   /* VZ keeps backups by default (EDT_BACKUP) */
     strutil_set_tab_width(ed->tab_width);
     ed->paging = PAGING_PAGE;
 }
@@ -426,10 +427,16 @@ void editor_backspace(Editor *ed)
     TextBuffer *t = editor_active(ed);
     if (t->cur_col > 0) {
         Line *l = cur_line_ptr(ed);
-        size_t prev = utf8_prev(l->text, l->len, t->cur_col);
-        int cp;
-        utf8_decode(l->text, l->len, prev, &cp);
-        push_undo_cp(ed, cp);
+        /* A base character and the marks hanging off it are one unit;
+         * deleting half of a cluster would leave a stray mark. */
+        size_t prev = grapheme_prev(l->text, l->len, t->cur_col);
+        for (size_t q = prev; q < t->cur_col;) {
+            int cp;
+            int n = utf8_decode(l->text, l->len, q, &cp);
+            if (n <= 0) break;
+            push_undo_cp(ed, cp);
+            q += (size_t)n;
+        }
         line_delete_bytes(l, prev, t->cur_col - prev);
         t->cur_col = prev;
         t->want_col = utf8_byte_to_col(l, t->cur_col);
@@ -453,10 +460,15 @@ void editor_delete_forward(Editor *ed)
     TextBuffer *t = editor_active(ed);
     Line *l = cur_line_ptr(ed);
     if (t->cur_col < l->len) {
-        int cp;
-        int n = utf8_decode(l->text, l->len, t->cur_col, &cp);
-        push_undo_cp(ed, cp);
-        line_delete_bytes(l, t->cur_col, (size_t)n);
+        size_t end = grapheme_next(l->text, l->len, t->cur_col);
+        for (size_t q = t->cur_col; q < end;) {
+            int cp;
+            int n = utf8_decode(l->text, l->len, q, &cp);
+            if (n <= 0) break;
+            push_undo_cp(ed, cp);
+            q += (size_t)n;
+        }
+        line_delete_bytes(l, t->cur_col, end - t->cur_col);
         t->modified = 1;
     } else if (t->cur_line + 1 < t->buf.count) {
         Line *nextl = &t->buf.lines[t->cur_line + 1];
@@ -472,10 +484,14 @@ void editor_delete_to_line_start(Editor *ed)
     TextBuffer *t = editor_active(ed);
     Line *l = cur_line_ptr(ed);
     while (t->cur_col > 0) {
-        size_t prev = utf8_prev(l->text, l->len, t->cur_col);
-        int cp;
-        utf8_decode(l->text, l->len, prev, &cp);
-        push_undo_cp(ed, cp);
+        size_t prev = grapheme_prev(l->text, l->len, t->cur_col);
+        for (size_t q = prev; q < t->cur_col;) {
+            int cp;
+            int n = utf8_decode(l->text, l->len, q, &cp);
+            if (n <= 0) break;
+            push_undo_cp(ed, cp);
+            q += (size_t)n;
+        }
         line_delete_bytes(l, prev, t->cur_col - prev);
         t->cur_col = prev;
     }
@@ -702,7 +718,7 @@ void editor_move_left(Editor *ed)
     TextBuffer *t = editor_active(ed);
     if (t->cur_col > 0) {
         Line *l = cur_line_ptr(ed);
-        t->cur_col = utf8_prev(l->text, l->len, t->cur_col);
+        t->cur_col = grapheme_prev(l->text, l->len, t->cur_col);
     } else if (t->cur_line > 0) {
         t->cur_line--;
         t->cur_col = t->buf.lines[t->cur_line].len;
@@ -715,7 +731,7 @@ void editor_move_right(Editor *ed)
     TextBuffer *t = editor_active(ed);
     Line *l = cur_line_ptr(ed);
     if (t->cur_col < l->len) {
-        t->cur_col = utf8_next(l->text, l->len, t->cur_col);
+        t->cur_col = grapheme_next(l->text, l->len, t->cur_col);
     } else if (t->cur_line + 1 < t->buf.count) {
         t->cur_line++;
         t->cur_col = 0;

@@ -14,6 +14,36 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <io.h>
+#include <sys/stat.h>
+
+/* Windows spells the POSIX names with an underscore. */
+#ifndef F_OK
+#define F_OK 0
+#endif
+#ifndef W_OK
+#define W_OK 2
+#endif
+
+static int file_exists(const char *path) { return _access(path, F_OK) == 0; }
+static int file_writable(const char *path) { return _access(path, W_OK) == 0; }
+
+/* Renames an existing file to *.bak before it is overwritten, the way
+ * VZ's backup option does. Failing to make the backup is not fatal, but
+ * it is reported. */
+static int make_backup(Editor *ed, const char *path)
+{
+    if (!ed->backup || !file_exists(path)) return 1;
+
+    char bak[PATH_MAX_LEN];
+    if (snprintf(bak, sizeof(bak), "%s.bak", path) >= (int)sizeof(bak)) return 1;
+    remove(bak);
+    if (rename(path, bak) != 0) {
+        editor_set_status(ed, "Could not write the backup %s", bak);
+        return 0;
+    }
+    return 1;
+}
 
 /* Reads a whole file into a malloc'd buffer. */
 static unsigned char *read_all(const char *path, size_t *out_len)
@@ -34,15 +64,18 @@ static unsigned char *read_all(const char *path, size_t *out_len)
     return data;
 }
 
-/* Decodes a file image into UTF-8 and reports what it was. */
-static char *decode_file(const char *path, Encoding *enc_out, EolStyle *eol_out,
-                         size_t *len_out)
+/* Decodes a file image into UTF-8 and reports what it was. When
+ * `forced` is not NULL the encoding is taken as given instead of being
+ * detected. */
+static char *decode_file_as(const char *path, const Encoding *forced,
+                            Encoding *enc_out, EolStyle *eol_out,
+                            size_t *len_out)
 {
     size_t raw_len;
     unsigned char *raw = read_all(path, &raw_len);
     if (!raw) return NULL;
 
-    Encoding enc = encoding_detect(raw, raw_len);
+    Encoding enc = forced ? *forced : encoding_detect(raw, raw_len);
     size_t bom = encoding_bom_size(raw, raw_len, enc);
 
     size_t u8len;
@@ -83,12 +116,18 @@ static size_t split_lines(LineArray *dst, size_t at, const char *s, size_t len)
     return added;
 }
 
-int editor_load_file(Editor *ed, const char *path)
+static char *decode_file(const char *path, Encoding *enc_out, EolStyle *eol_out,
+                        size_t *len_out)
+{
+    return decode_file_as(path, NULL, enc_out, eol_out, len_out);
+}
+
+static int load_file_common(Editor *ed, const char *path, const Encoding *forced)
 {
     Encoding enc;
     EolStyle eol;
     size_t len;
-    char *u8 = decode_file(path, &enc, &eol, &len);
+    char *u8 = decode_file_as(path, forced, &enc, &eol, &len);
     if (!u8) return -1;
 
     TextBuffer *t = editor_active(ed);
@@ -105,7 +144,22 @@ int editor_load_file(Editor *ed, const char *path)
     t->eol = eol;
     t->cur_line = t->cur_col = t->top_line = t->left_col = t->want_col = 0;
     t->block_mode = BLOCK_NONE;
+    /* A file we have no write permission for opens read only, so the
+     * first hint is not a failed save after an hour of editing. */
+    t->readonly = !file_writable(path);
     return 0;
+}
+
+int editor_load_file(Editor *ed, const char *path)
+{
+    return load_file_common(ed, path, NULL);
+}
+
+/* Re-reads a file with the encoding the user picked, for when detection
+ * guessed wrong. */
+int editor_load_file_as(Editor *ed, const char *path, Encoding enc)
+{
+    return load_file_common(ed, path, &enc);
 }
 
 /* Serializes a line range into one UTF-8 string with the buffer's line
@@ -132,12 +186,24 @@ static char *serialize(TextBuffer *t, size_t l0, size_t l1, size_t *out_len)
     return out;
 }
 
-static int write_encoded(const char *path, const char *u8, size_t len,
-                         Encoding enc, int append)
+static int write_encoded(Editor *ed, const char *path, const char *u8,
+                         size_t len, Encoding enc, int append)
 {
+    /* Refuse before touching anything: opening for write truncates, so
+     * finding out afterwards would already have destroyed the file. */
+    if (file_exists(path) && !file_writable(path)) {
+        editor_set_status(ed, "Cannot write to %s", path);
+        return -1;
+    }
+
     size_t raw_len;
     unsigned char *raw = encoding_from_utf8(u8, len, enc, &raw_len);
     if (!raw) return -1;
+
+    if (!append && !make_backup(ed, path)) {
+        free(raw);
+        return -1;
+    }
 
     /* When appending, the BOM belongs to the existing file only. */
     size_t skip = 0;
@@ -162,7 +228,7 @@ int editor_save_file(Editor *ed, const char *path)
     size_t len;
     char *u8 = serialize(t, 0, t->buf.count ? t->buf.count - 1 : 0, &len);
     if (!u8) return -1;
-    int rc = write_encoded(path, u8, len, t->encoding, 0);
+    int rc = write_encoded(ed, path, u8, len, t->encoding, 0);
     free(u8);
     if (rc != 0) return rc;
 
@@ -183,7 +249,7 @@ int editor_append_file(Editor *ed, const char *path)
     size_t len;
     char *u8 = serialize(t, l0, l1, &len);
     if (!u8) return -1;
-    int rc = write_encoded(path, u8, len, t->encoding, 1);
+    int rc = write_encoded(ed, path, u8, len, t->encoding, 1);
     free(u8);
     return rc;
 }
@@ -220,7 +286,7 @@ int editor_save_block(Editor *ed, const char *path, int append)
     size_t len;
     char *u8 = serialize(t, l0, l1, &len);
     if (!u8) return -1;
-    int rc = write_encoded(path, u8, len, t->encoding, append);
+    int rc = write_encoded(ed, path, u8, len, t->encoding, append);
     free(u8);
     return rc;
 }

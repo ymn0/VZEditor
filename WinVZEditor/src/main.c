@@ -5,6 +5,7 @@
  *   -r  open the files read only
  *   -x  treat search strings as regular expressions
  *   -i  ignore case when searching
+ *   -a  the terminal draws East Asian Ambiguous characters double width
  *   +f  load macro definitions from file f
  *
  * VZ can hold several files at once (Manual 2.6); listing more than one
@@ -32,6 +33,14 @@ static void open_one(Editor *ed, const char *path, int readonly, int first)
         editor_set_status(ed, "New file: %s", path);
     }
     editor_active(ed)->readonly = readonly;
+}
+
+/* The editor the resize hook repaints. */
+static Editor *g_redraw_editor;
+
+static void redraw_editor(void)
+{
+    if (g_redraw_editor && !mvm_get()->silent) screen_render(g_redraw_editor);
 }
 
 int main(int argc, char **argv)
@@ -66,6 +75,7 @@ int main(int argc, char **argv)
                 if (*p == 'r') readonly = 1;
                 else if (*p == 'x') ed.search_regex = 1;
                 else if (*p == 'i') ed.search_icase = 1;
+                else if (*p == 'a') strutil_set_ambiguous_wide(1);
             }
             continue;
         }
@@ -85,6 +95,8 @@ int main(int argc, char **argv)
     }
 
     screen_init();
+    g_redraw_editor = &ed;
+    input_set_redraw_hook(redraw_editor);
 
     while (!ed.quit) {
         /* ss (Manual 11.7): a macro can silence the screen while it

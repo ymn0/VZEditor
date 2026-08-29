@@ -409,17 +409,48 @@ static void do_goto_line(Editor *ed)
 static void do_set_encoding(Editor *ed)
 {
     static const char *const items[] = {
-        "UTF-8", "UTF-8 with BOM", "Shift-JIS (CP932)", "UTF-16LE", "UTF-16BE"
+        "UTF-8", "UTF-8 with BOM", "Shift-JIS (CP932)", "EUC-JP",
+        "ISO-2022-JP", "UTF-16LE", "UTF-16BE"
     };
-    int sel = prompt_menu("Save as encoding", items, 5);
-    if (sel < 0) return;
     static const Encoding encs[] = {
-        ENC_UTF8, ENC_UTF8_BOM, ENC_SJIS, ENC_UTF16LE, ENC_UTF16BE
+        ENC_UTF8, ENC_UTF8_BOM, ENC_SJIS, ENC_EUCJP, ENC_JIS,
+        ENC_UTF16LE, ENC_UTF16BE
     };
+    int n = (int)(sizeof(encs) / sizeof(encs[0]));
+    int sel = prompt_menu("Encoding", items, n);
+    if (sel < 0) return;
+
     TextBuffer *t = editor_active(ed);
+
+    /* Detection cannot always be right - Shift-JIS and EUC-JP overlap -
+     * so the same menu can re-read the file, which is the way out when
+     * the guess was wrong. */
+    int reread = prompt_confirm("Re-read the file with it? "
+                                "(Y=re-read / N=use when saving) ");
+    if (reread < 0) { editor_set_status(ed, "Cancelled"); return; }
+
+    if (reread == 1) {
+        if (!t->has_filename) {
+            editor_set_status(ed, "No file to re-read");
+            return;
+        }
+        if (t->modified &&
+            prompt_confirm("Abandon changes and re-read? (Y/N) ") != 1) {
+            editor_set_status(ed, "Cancelled");
+            return;
+        }
+        char path[PATH_MAX_LEN];
+        snprintf(path, sizeof(path), "%s", t->filename);
+        if (editor_load_file_as(ed, path, encs[sel]) == 0)
+            editor_set_status(ed, "Re-read as %s", encoding_name(encs[sel]));
+        else
+            editor_set_status(ed, "Cannot read: %s", path);
+        return;
+    }
+
     t->encoding = encs[sel];
     t->modified = 1;
-    editor_set_status(ed, "Encoding: %s", encoding_name(t->encoding));
+    editor_set_status(ed, "Saving as %s", encoding_name(t->encoding));
 }
 
 /* Shift+F4: move the split divider with the arrow keys. */

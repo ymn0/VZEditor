@@ -7,6 +7,7 @@
 void screen_init(void);
 void screen_shutdown(void);
 void screen_get_size(int *cols, int *rows);
+void screen_invalidate(void);
 
 /* Draws the whole editor: one or two text panes plus the status line. */
 void screen_render(Editor *ed);

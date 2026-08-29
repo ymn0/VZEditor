@@ -58,6 +58,15 @@ void input_inject_text(const char *utf8, size_t len)
     }
 }
 
+/* Redraw hook, so a resize that arrives while we are blocked waiting for
+ * a key repaints instead of sitting stale until the next keystroke. */
+static void (*g_redraw)(void);
+
+void input_set_redraw_hook(void (*fn)(void))
+{
+    g_redraw = fn;
+}
+
 int input_next_key(KeyInput *out)
 {
     if (!inject_empty()) {
@@ -71,6 +80,13 @@ int input_next_key(KeyInput *out)
         INPUT_RECORD rec;
         DWORD n;
         if (!ReadConsoleInputW(hIn, &rec, 1, &n) || n == 0) return 0;
+        if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT) {
+            /* The console was resized: repaint at the new geometry and
+             * keep waiting for a key. */
+            screen_invalidate();
+            if (g_redraw) g_redraw();
+            continue;
+        }
         if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) continue;
 
         const KEY_EVENT_RECORD *k = &rec.Event.KeyEvent;

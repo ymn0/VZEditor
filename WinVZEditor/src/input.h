@@ -20,6 +20,10 @@ typedef struct {
     int alt;
 } KeyInput;
 
+/* Called when the console is resized while input is blocked, so the
+ * screen can be repainted before the next key arrives. */
+void input_set_redraw_hook(void (*fn)(void));
+
 /* Blocks until a key is available. Returns 1 on success. */
 int input_next_key(KeyInput *out);
 

@@ -52,6 +52,8 @@ typedef enum {
     ENC_UTF8 = 0,
     ENC_UTF8_BOM,
     ENC_SJIS,      /* CP932 - what the original VZ files use */
+    ENC_EUCJP,     /* CP51932 - common on older Unix-side Japanese text */
+    ENC_JIS,       /* CP50221 - ISO-2022-JP, as used in mail and news */
     ENC_UTF16LE,
     ENC_UTF16BE
 } Encoding;
@@ -201,6 +203,7 @@ typedef struct {
     int insert_mode;   /* 1 = insert, 0 = overwrite */
     int tab_width;
     int no_kill_stack; /* ux: do not keep deleted text (Manual 11.7) */
+    int backup;        /* keep a .bak copy when overwriting (VZ's Eb) */
     int last_cmd;      /* for CMD_REPEAT (Ctrl+[) */
     int last_cmd_arg;
 } Editor;
@@ -315,6 +318,7 @@ int editor_exec(Editor *ed, Command cmd, int arg);
 
 /* --- File I/O (fileio.c) --- */
 int editor_load_file(Editor *ed, const char *path);   /* into active text */
+int editor_load_file_as(Editor *ed, const char *path, Encoding enc);
 int editor_save_file(Editor *ed, const char *path);
 int editor_append_file(Editor *ed, const char *path); /* ESC A */
 int editor_insert_file(Editor *ed, const char *path); /* ESC I */
@@ -331,6 +335,18 @@ int codepoint_display_width(int cp); /* 0, 1 or 2 columns */
 int display_width_at(int cp, size_t col);
 void strutil_set_tab_width(int n);
 int strutil_tab_width(void);
+void strutil_set_ambiguous_wide(int on);
+int strutil_ambiguous_wide(void);
+int cp_is_ambiguous(int cp);
+/* Marks that attach to the character before them and take no width:
+ * combining diacriticals, the NFD voiced marks, and the SVS/IVS
+ * variation selectors. */
+int cp_is_combining(int cp);
+int cp_is_variation_selector(int cp);
+/* Grapheme cluster boundaries - a base character plus its marks. The
+ * cursor and the delete commands move by these, not by codepoint. */
+size_t grapheme_next(const char *s, size_t len, size_t pos);
+size_t grapheme_prev(const char *s, size_t len, size_t pos);
 size_t utf8_col_to_byte(const Line *l, size_t col);
 size_t utf8_byte_to_col(const Line *l, size_t byte_pos);
 size_t line_display_width(const Line *l);

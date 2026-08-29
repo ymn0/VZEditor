@@ -23,9 +23,111 @@ void strutil_set_tab_width(int n)
 
 int strutil_tab_width(void) { return g_tab_width; }
 
+/* East Asian "Ambiguous" characters are one cell in most terminals and
+ * two in a Japanese font. Which it is is a property of the terminal, not
+ * the text, so it is a setting - the same choice n8 exposes. */
+static int g_ambiguous_wide = 0;
+
+void strutil_set_ambiguous_wide(int on) { g_ambiguous_wide = (on != 0); }
+int strutil_ambiguous_wide(void) { return g_ambiguous_wide; }
+
+/* The Ambiguous ranges that actually turn up in text and in this
+ * editor's own frames. */
+int cp_is_ambiguous(int cp)
+{
+    if (cp == 0x00A1 || cp == 0x00A4 || cp == 0x00A7 || cp == 0x00A8) return 1;
+    if (cp == 0x00AA || cp == 0x00AD || cp == 0x00AE || cp == 0x00B0) return 1;
+    if (cp >= 0x00B1 && cp <= 0x00B4) return 1;
+    if (cp >= 0x00B6 && cp <= 0x00BA) return 1;
+    if (cp >= 0x00BC && cp <= 0x00BF) return 1;
+    if (cp == 0x00C6 || cp == 0x00D0 || cp == 0x00D7 || cp == 0x00D8) return 1;
+    if (cp >= 0x00DE && cp <= 0x00E1) return 1;
+    if (cp == 0x00E6) return 1;
+    if (cp >= 0x00E8 && cp <= 0x00EA) return 1;
+    if (cp == 0x00EC || cp == 0x00ED || cp == 0x00F0) return 1;
+    if (cp == 0x00F2 || cp == 0x00F3 || cp == 0x00F7 || cp == 0x00F8) return 1;
+    if (cp >= 0x00F9 && cp <= 0x00FA) return 1;
+    if (cp == 0x00FC || cp == 0x00FE) return 1;
+    if (cp >= 0x0391 && cp <= 0x03C9) return 1;   /* Greek */
+    if (cp >= 0x0401 && cp <= 0x044F) return 1;   /* Cyrillic */
+    if (cp >= 0x2010 && cp <= 0x203B) return 1;   /* general punctuation */
+    if (cp >= 0x2160 && cp <= 0x217B) return 1;   /* Roman numerals */
+    if (cp >= 0x2190 && cp <= 0x21BB) return 1;   /* arrows */
+    if (cp >= 0x2200 && cp <= 0x22BF) return 1;   /* maths */
+    if (cp >= 0x2460 && cp <= 0x24FF) return 1;   /* enclosed alphanumerics */
+    if (cp >= 0x2500 && cp <= 0x254B) return 1;   /* box drawing */
+    if (cp >= 0x2550 && cp <= 0x2593) return 1;   /* box drawing, blocks */
+    if (cp >= 0x25A0 && cp <= 0x25EF) return 1;   /* geometric shapes */
+    if (cp >= 0x2605 && cp <= 0x2642) return 1;   /* misc symbols */
+    if (cp >= 0x2660 && cp <= 0x266F) return 1;   /* card suits, music */
+    return 0;
+}
+
+/* Marks that hang off the preceding character and take no width of
+ * their own: NFD voiced marks, the combining diacriticals, and the
+ * variation selectors that pick a glyph (SVS and IVS). Getting these
+ * wrong is what makes a cursor drift through Japanese text. */
+int cp_is_combining(int cp)
+{
+    if (cp >= 0x0300 && cp <= 0x036F) return 1;   /* combining diacriticals */
+    if (cp >= 0x1AB0 && cp <= 0x1AFF) return 1;
+    if (cp >= 0x20D0 && cp <= 0x20FF) return 1;
+    if (cp == 0x3099 || cp == 0x309A) return 1;   /* NFD 濁点 / 半濁点 */
+    if (cp >= 0xFE20 && cp <= 0xFE2F) return 1;
+    if (cp >= 0x200B && cp <= 0x200D) return 1;   /* ZWSP, ZWNJ, ZWJ */
+    if (cp == 0xFEFF) return 1;                   /* BOM as zero width */
+    return 0;
+}
+
+int cp_is_variation_selector(int cp)
+{
+    if (cp >= 0xFE00 && cp <= 0xFE0F) return 1;      /* SVS */
+    if (cp >= 0xE0100 && cp <= 0xE01EF) return 1;    /* IVS */
+    return 0;
+}
+
+static int cp_is_zero_width(int cp)
+{
+    return cp_is_combining(cp) || cp_is_variation_selector(cp);
+}
+
+/* Start of the next grapheme cluster: a base character plus every mark
+ * that attaches to it. */
+size_t grapheme_next(const char *s, size_t len, size_t pos)
+{
+    if (pos >= len) return len;
+    size_t p = utf8_next(s, len, pos);
+    while (p < len) {
+        int cp;
+        int n = utf8_decode(s, len, p, &cp);
+        if (n <= 0 || !cp_is_zero_width(cp)) break;
+        p += (size_t)n;
+    }
+    return p;
+}
+
+size_t grapheme_prev(const char *s, size_t len, size_t pos)
+{
+    if (pos == 0) return 0;
+    size_t p = utf8_prev(s, len, pos);
+    while (p > 0) {
+        int cp;
+        utf8_decode(s, len, p, &cp);
+        if (!cp_is_zero_width(cp)) break;
+        p = utf8_prev(s, len, p);
+    }
+    return p;
+}
+
 int display_width_at(int cp, size_t col)
 {
     if (cp == '\t') return g_tab_width - (int)(col % (size_t)g_tab_width);
+    /* Control characters are shown as ^X rather than swallowed, so that
+     * stray bytes in a file are visible instead of silently hidden. */
+    if (cp != 0 && cp < 0x20) return 2;
+    if (cp == 0x7F) return 2;
+    if (cp_is_zero_width(cp)) return 0;
+    if (g_ambiguous_wide && cp_is_ambiguous(cp)) return 2;
     return codepoint_display_width(cp);
 }
 
@@ -121,10 +223,9 @@ size_t line_display_width(const Line *l)
     size_t w = 0, pos = 0;
     while (pos < l->len) {
         int cp;
-        int n = utf8_decode(l->text, l->len, pos, &cp);
-        if (n <= 0) break;
+        if (utf8_decode(l->text, l->len, pos, &cp) <= 0) break;
         w += (size_t)display_width_at(cp, w);
-        pos += (size_t)n;
+        pos = grapheme_next(l->text, l->len, pos);
     }
     return w;
 }
@@ -137,12 +238,13 @@ size_t utf8_col_to_byte(const Line *l, size_t col)
     size_t w = 0, pos = 0;
     while (pos < l->len) {
         int cp;
-        int n = utf8_decode(l->text, l->len, pos, &cp);
-        if (n <= 0) break;
+        if (utf8_decode(l->text, l->len, pos, &cp) <= 0) break;
         size_t cw = (size_t)display_width_at(cp, w);
         if (w + cw > col) return pos;
         w += cw;
-        pos += (size_t)n;
+        /* Step over the whole cluster: a column must never resolve to a
+         * combining mark hanging off the character before it. */
+        pos = grapheme_next(l->text, l->len, pos);
     }
     return l->len;
 }
@@ -152,10 +254,9 @@ size_t utf8_byte_to_col(const Line *l, size_t byte_pos)
     size_t w = 0, pos = 0;
     while (pos < byte_pos && pos < l->len) {
         int cp;
-        int n = utf8_decode(l->text, l->len, pos, &cp);
-        if (n <= 0) break;
+        if (utf8_decode(l->text, l->len, pos, &cp) <= 0) break;
         w += (size_t)display_width_at(cp, w);
-        pos += (size_t)n;
+        pos = grapheme_next(l->text, l->len, pos);
     }
     return w;
 }

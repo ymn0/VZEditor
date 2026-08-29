@@ -26,8 +26,14 @@ static WORD g_attr_normal = FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
 static WORD g_attr_reverse;
 static WORD g_attr_dim;
 
-/* Current frame and the shadow of what the console already shows. */
+#define CELL_MARKS 2     /* combining marks / selectors carried per cell */
+
+/* Current frame and the shadow of what the console already shows. Marks
+ * that attach to a base character (NFD voiced marks, SVS/IVS selectors)
+ * ride along in g_mk so they reach the console in the same write and the
+ * terminal composes them onto the base. */
 static int *g_cp, *g_shadow_cp;
+static int *g_mk, *g_shadow_mk;
 static WORD *g_at, *g_shadow_at;
 static int g_cols, g_rows, g_alloc;
 static int g_shadow_valid;
@@ -60,9 +66,17 @@ void screen_shutdown(void)
 {
     SetConsoleTextAttribute(g_hOut, g_attr_normal);
     free(g_cp); free(g_at); free(g_shadow_cp); free(g_shadow_at);
-    g_cp = g_shadow_cp = NULL;
+    free(g_mk); free(g_shadow_mk);
+    g_cp = g_shadow_cp = g_mk = g_shadow_mk = NULL;
     g_at = g_shadow_at = NULL;
     g_alloc = 0;
+}
+
+/* Throws away the shadow so the next draw repaints every row. Used when
+ * the console geometry changed underneath us. */
+void screen_invalidate(void)
+{
+    g_shadow_valid = 0;
 }
 
 void screen_get_size(int *cols, int *rows)
@@ -91,8 +105,12 @@ static int grid_prepare(void)
         WORD *nat = (WORD *)realloc(g_at, (size_t)need * sizeof(WORD));
         int *scp = (int *)realloc(g_shadow_cp, (size_t)need * sizeof(int));
         WORD *sat = (WORD *)realloc(g_shadow_at, (size_t)need * sizeof(WORD));
-        if (!ncp || !nat || !scp || !sat) return 0;
+        int *nmk = (int *)realloc(g_mk, (size_t)need * CELL_MARKS * sizeof(int));
+        int *smk = (int *)realloc(g_shadow_mk,
+                                  (size_t)need * CELL_MARKS * sizeof(int));
+        if (!ncp || !nat || !scp || !sat || !nmk || !smk) return 0;
         g_cp = ncp; g_at = nat; g_shadow_cp = scp; g_shadow_at = sat;
+        g_mk = nmk; g_shadow_mk = smk;
         g_alloc = need;
         g_shadow_valid = 0;
     }
@@ -100,14 +118,28 @@ static int grid_prepare(void)
     g_cols = cols;
     g_rows = rows;
     for (int i = 0; i < need; i++) { g_cp[i] = ' '; g_at[i] = g_attr_normal; }
+    memset(g_mk, 0, (size_t)need * CELL_MARKS * sizeof(int));
     return 1;
 }
 
 static void put_cell(int x, int y, int cp, WORD attr)
 {
     if (x < 0 || y < 0 || x >= g_cols || y >= g_rows) return;
-    g_cp[y * g_cols + x] = cp;
-    g_at[y * g_cols + x] = attr;
+    int i = y * g_cols + x;
+    g_cp[i] = cp;
+    g_at[i] = attr;
+    g_mk[i * CELL_MARKS] = 0;
+    g_mk[i * CELL_MARKS + 1] = 0;
+}
+
+/* Attaches a combining mark or variation selector to the cell. */
+static void put_mark(int x, int y, int cp)
+{
+    if (x < 0 || y < 0 || x >= g_cols || y >= g_rows) return;
+    int i = (y * g_cols + x) * CELL_MARKS;
+    for (int k = 0; k < CELL_MARKS; k++) {
+        if (g_mk[i + k] == 0) { g_mk[i + k] = cp; return; }
+    }
 }
 
 /* Writes UTF-8 text into the grid, clipped to `width` cells. Returns the
@@ -118,15 +150,22 @@ static int put_utf8(int x, int y, const char *s, size_t len, int width, WORD att
     size_t pos = 0;
     while (pos < len && used < width) {
         int cp;
-        int n = utf8_decode(s, len, pos, &cp);
-        if (n <= 0) break;
-        pos += (size_t)n;
-        int w = codepoint_display_width(cp);
-        if (w == 0) continue;
+        if (utf8_decode(s, len, pos, &cp) <= 0) break;
+        size_t next = grapheme_next(s, len, pos);
+        int w = display_width_at(cp, (size_t)used);
+        if (w == 0) { pos = next; continue; }
         if (used + w > width) break; /* would straddle the edge */
         put_cell(x + used, y, cp, attr);
         if (w == 2) put_cell(x + used + 1, y, CELL_CONT, attr);
+        for (size_t q = utf8_next(s, len, pos); q < next;) {
+            int mcp;
+            int mn = utf8_decode(s, len, q, &mcp);
+            if (mn <= 0) break;
+            put_mark(x + used, y, mcp);
+            q += (size_t)mn;
+        }
         used += w;
+        pos = next;
     }
     return used;
 }
@@ -134,6 +173,24 @@ static int put_utf8(int x, int y, const char *s, size_t len, int width, WORD att
 static void fill_row(int x, int y, int width, int cp, WORD attr)
 {
     for (int i = 0; i < width; i++) put_cell(x + i, y, cp, attr);
+}
+
+/* The box-drawing characters are East Asian Ambiguous: in a Japanese
+ * font they take two cells and the frames come apart. When the user has
+ * told us the terminal does that, draw the frames in ASCII instead. */
+typedef struct { int h, v, tl, tr, bl, br; } FrameChars;
+
+static FrameChars frame_chars(void)
+{
+    FrameChars f;
+    if (strutil_ambiguous_wide()) {
+        f.h = '-'; f.v = '|';
+        f.tl = f.tr = f.bl = f.br = '+';
+    } else {
+        f.h = 0x2500; f.v = 0x2502;
+        f.tl = 0x250C; f.tr = 0x2510; f.bl = 0x2514; f.br = 0x2518;
+    }
+    return f;
 }
 
 static int cp_to_utf16(int cp, WCHAR out[2])
@@ -148,17 +205,21 @@ static int cp_to_utf16(int cp, WCHAR out[2])
 /* Pushes the grid to the console, one changed row at a time. */
 static void grid_flush(void)
 {
-    WCHAR *buf = (WCHAR *)malloc((size_t)(g_cols * 2 + 2) * sizeof(WCHAR));
+    WCHAR *buf = (WCHAR *)malloc((size_t)(g_cols * 2 * (CELL_MARKS + 1) + 2) *
+                                 sizeof(WCHAR));
     if (!buf) return;
 
     for (int y = 0; y < g_rows; y++) {
         const int *cp = &g_cp[y * g_cols];
         const WORD *at = &g_at[y * g_cols];
+        const int *mk = &g_mk[y * g_cols * CELL_MARKS];
         if (g_shadow_valid) {
             const int *scp = &g_shadow_cp[y * g_cols];
             const WORD *sat = &g_shadow_at[y * g_cols];
+            const int *smk = &g_shadow_mk[y * g_cols * CELL_MARKS];
             if (memcmp(cp, scp, (size_t)g_cols * sizeof(int)) == 0 &&
-                memcmp(at, sat, (size_t)g_cols * sizeof(WORD)) == 0)
+                memcmp(at, sat, (size_t)g_cols * sizeof(WORD)) == 0 &&
+                memcmp(mk, smk, (size_t)g_cols * CELL_MARKS * sizeof(int)) == 0)
                 continue;
         }
 
@@ -173,6 +234,13 @@ static void grid_flush(void)
                     int en = cp_to_utf16(cp[x], enc);
                     buf[n++] = enc[0];
                     if (en == 2) buf[n++] = enc[1];
+                    for (int k = 0; k < CELL_MARKS; k++) {
+                        int m = mk[x * CELL_MARKS + k];
+                        if (!m) break;
+                        en = cp_to_utf16(m, enc);
+                        buf[n++] = enc[0];
+                        if (en == 2) buf[n++] = enc[1];
+                    }
                 }
                 x++;
             }
@@ -187,6 +255,8 @@ static void grid_flush(void)
     SetConsoleTextAttribute(g_hOut, g_attr_normal);
     memcpy(g_shadow_cp, g_cp, (size_t)(g_cols * g_rows) * sizeof(int));
     memcpy(g_shadow_at, g_at, (size_t)(g_cols * g_rows) * sizeof(WORD));
+    memcpy(g_shadow_mk, g_mk,
+           (size_t)(g_cols * g_rows) * CELL_MARKS * sizeof(int));
     g_shadow_valid = 1;
     free(buf);
 }
@@ -245,17 +315,20 @@ static void render_pane(Editor *ed, TextBuffer *t, int x, int y, int w, int h,
                 continue;
             }
             int cp;
-            int n = utf8_decode(l->text, l->len, pos, &cp);
-            if (n <= 0) break;
+            if (utf8_decode(l->text, l->len, pos, &cp) <= 0) break;
+            /* One grapheme cluster at a time: a base character plus any
+             * combining marks or variation selectors, which must stay
+             * with it both on screen and under the cursor. */
+            size_t next = grapheme_next(l->text, l->len, pos);
             /* A tab spans however many cells the next tab stop is away,
              * so its width has to be measured from the column it starts
              * at - the same rule the column arithmetic uses. */
             int cw = display_width_at(cp, col);
-            if (cw == 0) { pos += (size_t)n; continue; }
+            if (cw == 0) { pos = next; continue; }
 
             if (col + (size_t)cw <= t->left_col) {
                 col += (size_t)cw;
-                pos += (size_t)n;
+                pos = next;
                 continue;
             }
             WORD a = in_block(t, li, col, pos) ? g_attr_reverse : g_attr_normal;
@@ -266,20 +339,35 @@ static void render_pane(Editor *ed, TextBuffer *t, int x, int y, int w, int h,
                 int shown = (int)(col + (size_t)cw - t->left_col);
                 while (shown-- > 0 && cell < w) put_cell(x + cell++, y + r, ' ', a);
                 col += (size_t)cw;
-                pos += (size_t)n;
+                pos = next;
                 continue;
             }
             if (cell + cw > w) { put_cell(x + cell, y + r, ' ', a); cell++; break; }
 
             if (cp == '\t') {
                 for (int k = 0; k < cw; k++) put_cell(x + cell + k, y + r, ' ', a);
+            } else if (cp < 0x20 || cp == 0x7F) {
+                /* Stray control bytes are shown as ^X so they cannot hide
+                 * in the file unnoticed. */
+                put_cell(x + cell, y + r, '^', a);
+                put_cell(x + cell + 1, y + r,
+                         (cp == 0x7F) ? '?' : ('@' + cp), a);
             } else {
                 put_cell(x + cell, y + r, cp, a);
                 if (cw == 2) put_cell(x + cell + 1, y + r, CELL_CONT, a);
+                /* Hand the marks to the same cell so the terminal
+                 * composes them onto the base character. */
+                for (size_t q = utf8_next(l->text, l->len, pos); q < next;) {
+                    int mcp;
+                    int mn = utf8_decode(l->text, l->len, q, &mcp);
+                    if (mn <= 0) break;
+                    put_mark(x + cell, y + r, mcp);
+                    q += (size_t)mn;
+                }
             }
             cell += cw;
             col += (size_t)cw;
-            pos += (size_t)n;
+            pos = next;
         }
     }
     (void)focused;
@@ -319,7 +407,7 @@ void screen_render(Editor *ed)
 
         char title[PATH_MAX_LEN + 32];
         format_title(ed, oth, title, sizeof(title));
-        fill_row(0, div, g_cols, 0x2500, g_attr_dim); /* horizontal rule */
+        fill_row(0, div, g_cols, frame_chars().h, g_attr_dim); /* rule */
         put_utf8(1, div, title, strlen(title),
                  g_cols - 2 < 0 ? 0 : g_cols - 2, g_attr_dim);
 
@@ -334,7 +422,8 @@ void screen_render(Editor *ed)
         if (div > g_cols - 5) div = g_cols - 5;
 
         render_pane(ed, act, 0, 0, div, text_rows, 1);
-        for (int r = 0; r < text_rows; r++) put_cell(div, r, 0x2502, g_attr_dim);
+        for (int r = 0; r < text_rows; r++)
+            put_cell(div, r, frame_chars().v, g_attr_dim);
         render_pane(ed, oth, div + 1, 0, g_cols - div - 1, text_rows, 0);
 
         cur_x = (int)(utf8_byte_to_col(&act->buf.lines[act->cur_line], act->cur_col)
@@ -393,6 +482,8 @@ void screen_prompt(const char *prompt, const char *buf, size_t cursor_byte)
     if (g_shadow_valid) {
         memcpy(g_cp, g_shadow_cp, (size_t)(g_cols * g_rows) * sizeof(int));
         memcpy(g_at, g_shadow_at, (size_t)(g_cols * g_rows) * sizeof(WORD));
+        memcpy(g_mk, g_shadow_mk,
+               (size_t)(g_cols * g_rows) * CELL_MARKS * sizeof(int));
     }
 
     int y = g_rows - 1;
@@ -424,6 +515,8 @@ void screen_menu(const char *title, const char *const *items, int count, int sel
     if (g_shadow_valid) {
         memcpy(g_cp, g_shadow_cp, (size_t)(g_cols * g_rows) * sizeof(int));
         memcpy(g_at, g_shadow_at, (size_t)(g_cols * g_rows) * sizeof(WORD));
+        memcpy(g_mk, g_shadow_mk,
+               (size_t)(g_cols * g_rows) * CELL_MARKS * sizeof(int));
     }
 
     int inner = (int)strlen(title);
@@ -442,17 +535,18 @@ void screen_menu(const char *title, const char *const *items, int count, int sel
     if (y0 < 0) y0 = 0;
 
     /* Frame. */
-    put_cell(x0, y0, 0x250C, g_attr_normal);
-    put_cell(x0 + boxw - 1, y0, 0x2510, g_attr_normal);
-    put_cell(x0, y0 + boxh - 1, 0x2514, g_attr_normal);
-    put_cell(x0 + boxw - 1, y0 + boxh - 1, 0x2518, g_attr_normal);
+    FrameChars fc = frame_chars();
+    put_cell(x0, y0, fc.tl, g_attr_normal);
+    put_cell(x0 + boxw - 1, y0, fc.tr, g_attr_normal);
+    put_cell(x0, y0 + boxh - 1, fc.bl, g_attr_normal);
+    put_cell(x0 + boxw - 1, y0 + boxh - 1, fc.br, g_attr_normal);
     for (int i = 1; i < boxw - 1; i++) {
-        put_cell(x0 + i, y0, 0x2500, g_attr_normal);
-        put_cell(x0 + i, y0 + boxh - 1, 0x2500, g_attr_normal);
+        put_cell(x0 + i, y0, fc.h, g_attr_normal);
+        put_cell(x0 + i, y0 + boxh - 1, fc.h, g_attr_normal);
     }
     for (int i = 1; i < boxh - 1; i++) {
-        put_cell(x0, y0 + i, 0x2502, g_attr_normal);
-        put_cell(x0 + boxw - 1, y0 + i, 0x2502, g_attr_normal);
+        put_cell(x0, y0 + i, fc.v, g_attr_normal);
+        put_cell(x0 + boxw - 1, y0 + i, fc.v, g_attr_normal);
     }
     put_utf8(x0 + 2, y0, title, strlen(title), inner - 2, g_attr_normal);
 
@@ -496,7 +590,7 @@ void screen_filer_text(int x, int y, int w, const char *utf8, int style)
 
 void screen_filer_vrule(int x, int y, int h)
 {
-    for (int i = 0; i < h; i++) put_cell(x, y + i, 0x2502, g_attr_dim);
+    for (int i = 0; i < h; i++) put_cell(x, y + i, frame_chars().v, g_attr_dim);
 }
 
 void screen_filer_end(void)

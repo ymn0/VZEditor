@@ -210,6 +210,38 @@ static void test_utf8(void)
     strutil_set_tab_width(8);
     line_free(&tl);
 
+    /* Combining marks and variation selectors belong to the character
+     * before them: zero width, and one unit for the cursor. */
+    Line cl;
+    line_init(&cl);
+    const char *ka = "\xe3\x81\x8b\xe3\x82\x99";      /* か + NFD U+3099 */
+    line_set(&cl, ka, strlen(ka));
+    ok_int((long)line_display_width(&cl), 2, "base plus voiced mark is 2 columns");
+    ok_int((long)grapheme_next(cl.text, cl.len, 0), 6, "the pair is one cluster");
+    ok_int((long)grapheme_prev(cl.text, cl.len, 6), 0, "and steps back as one");
+    line_free(&cl);
+
+    line_init(&cl);
+    const char *ivs = "\xe8\x91\x9b\xf3\xa0\x84\x80"; /* 葛 + IVS U+E0100 */
+    line_set(&cl, ivs, strlen(ivs));
+    ok_int((long)line_display_width(&cl), 2, "base plus IVS selector is 2 columns");
+    ok_int((long)grapheme_next(cl.text, cl.len, 0), 7, "selector joins its base");
+    line_free(&cl);
+
+    ok(cp_is_combining(0x3099), "U+3099 is a combining mark");
+    ok(cp_is_variation_selector(0xFE00), "U+FE00 is a variation selector");
+    ok(cp_is_variation_selector(0xE0100), "U+E0100 is a variation selector");
+
+    /* Control characters are shown as ^X, so two columns, not hidden. */
+    ok_int(display_width_at(0x01, 0), 2, "a control character takes two columns");
+
+    /* Ambiguous width is a property of the terminal, so it is a setting. */
+    ok_int(display_width_at(0x2500, 0), 1, "box drawing is narrow by default");
+    strutil_set_ambiguous_wide(1);
+    ok_int(display_width_at(0x2500, 0), 2, "and wide when the terminal says so");
+    ok_int(display_width_at('a', 0), 1, "ascii is unaffected by that setting");
+    strutil_set_ambiguous_wide(0);
+
     ok_int(cp_to_halfwidth(0xFF21), 'A', "fullwidth A to halfwidth");
     ok_int(cp_to_fullwidth('A'), 0xFF21, "halfwidth A to fullwidth");
     ok_int(cp_to_halfwidth(0x3000), ' ', "ideographic space to space");
@@ -268,6 +300,21 @@ static void test_editing(void)
     editor_uncut(&ed);
     dump(&ed, buf, sizeof(buf));
     ok_str(buf, "hello world\nsecond line", "uncut restores it");
+
+    /* A cluster moves and deletes as one unit. */
+    const char *cluster[] = { "\xe3\x81\x8b\xe3\x82\x99X" };  /* か゛X */
+    load_lines(&ed, cluster, 1);
+    editor_move_right(&ed);
+    ok_int((long)editor_active(&ed)->cur_col, 6, "right steps over the whole cluster");
+    editor_move_left(&ed);
+    ok_int((long)editor_active(&ed)->cur_col, 0, "left steps back over it");
+    editor_move_line_end(&ed);
+    editor_backspace(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "\xe3\x81\x8b\xe3\x82\x99", "backspace removed only the X");
+    editor_backspace(&ed);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "", "backspace took the mark with its base");
 
     /* Multibyte editing. */
     const char *jp[] = { "日本語テキスト" };

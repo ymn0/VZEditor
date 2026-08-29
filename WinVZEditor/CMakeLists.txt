@@ -16,6 +16,7 @@ set(VZWIN_CORE_SOURCES
     src/mvar.c
     src/mcmd.c
     src/minterp.c
+    src/fileinfo.c
 )
 
 set(VZWIN_WIN32_SOURCES

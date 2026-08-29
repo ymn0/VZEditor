@@ -11,6 +11,7 @@
 #include "input.h"
 #include "macro.h"
 #include "encoding.h"
+#include "fileinfo.h"
 #include "filer.h"
 
 #include <windows.h>
@@ -19,6 +20,87 @@
 #include <string.h>
 
 /* ---------------- helpers ---------------- */
+
+/* The file was read once; if something else has written it since,
+ * overwriting would throw that away without anyone noticing. */
+static int ok_to_overwrite(Editor *ed, const char *path)
+{
+    TextBuffer *t = editor_active(ed);
+    if (!t->has_filename || strcmp(t->filename, path) != 0) return 1;
+    if (!fileinfo_changed(t)) return 1;
+
+    char msg[PATH_MAX_LEN + 96];
+    snprintf(msg, sizeof(msg),
+             "%s changed on disk since it was read. Overwrite? (Y/N) ", path);
+    return prompt_confirm(msg) == 1;
+}
+
+/* Saves the active text, checking first. Returns 0 on success. */
+static int save_checked(Editor *ed, const char *path)
+{
+    if (!ok_to_overwrite(ed, path)) return -3;
+    return editor_save_file(ed, path);
+}
+
+/* Claims the advisory lock for a file about to be opened in the active
+ * slot. Returns 1 to go ahead, 0 to cancel; *readonly is raised when the
+ * user chooses to look without editing. */
+static int claim_lock(Editor *ed, const char *path, int *readonly)
+{
+    char owner[192];
+    int r = filelock_acquire(editor_active(ed), path, owner, sizeof(owner));
+    if (r != 0) return 1;   /* claimed, or the directory takes no lock */
+
+    char msg[PATH_MAX_LEN + 256];
+    snprintf(msg, sizeof(msg),
+             "%s looks open elsewhere (%s). Open read only? (Y/N/ESC) ",
+             path, owner[0] ? owner : "no details");
+    int a = prompt_confirm(msg);
+    if (a < 0) return 0;
+    if (a == 1) {
+        *readonly = 1;
+    } else {
+        /* Editing anyway: take the lock over, so one left behind by an
+         * editor that crashed does not sit there for ever. */
+        filelock_take_over(editor_active(ed), path);
+    }
+    return 1;
+}
+
+/* Re-checks every open file against the disk. Called after anything
+ * that may have run a build or a checkout under us. */
+void command_check_external_changes(Editor *ed)
+{
+    int keep = ed->active;
+    for (int i = 0; i < MAX_TEXTS; i++) {
+        TextBuffer *t = &ed->texts[i];
+        if (!t->in_use || !t->has_filename || !fileinfo_changed(t)) continue;
+
+        if (t->modified) {
+            /* Both versions matter; the user decides, so only say so -
+             * and re-stamp, to say it once per change and not per key. */
+            editor_set_status(ed, "%s changed on disk and has unsaved edits here",
+                              t->filename);
+            fileinfo_stamp(t);
+            continue;
+        }
+        char msg[PATH_MAX_LEN + 64];
+        snprintf(msg, sizeof(msg), "%s changed on disk. Re-read it? (Y/N) ",
+                 t->filename);
+        if (prompt_confirm(msg) == 1) {
+            char path[PATH_MAX_LEN];
+            snprintf(path, sizeof(path), "%s", t->filename);
+            ed->active = i;
+            if (editor_load_file(ed, path) != 0)
+                editor_set_status(ed, "Cannot re-read %s", path);
+            else
+                editor_set_status(ed, "Re-read: %s", path);
+        } else {
+            fileinfo_stamp(t);   /* the user knows; stop asking */
+        }
+    }
+    ed->active = keep;
+}
 
 /* Offers to save the active text if it has unsaved changes. Returns 0
  * when the user cancelled the whole operation. */
@@ -39,7 +121,7 @@ static int confirm_save_active(Editor *ed, const char *verb)
             if (!prompt_line("Save as: ", path, sizeof(path), &hist_file) || !path[0])
                 return 0;
         }
-        if (editor_save_file(ed, path) != 0) {
+        if (save_checked(ed, path) != 0) {
             editor_set_status(ed, "Save failed: %s", path);
             return 0;
         }
@@ -72,7 +154,7 @@ int command_save_all_modified(Editor *ed, const char *verb)
             snprintf(pr, sizeof(pr), "Save as: ");
             if (!prompt_line(pr, path, sizeof(path), &hist_file) || !path[0]) continue;
         }
-        if (editor_save_file(ed, path) != 0)
+        if (save_checked(ed, path) != 0)
             editor_set_status(ed, "Save failed: %s", path);
     }
     ed->active = save_to;
@@ -80,20 +162,27 @@ int command_save_all_modified(Editor *ed, const char *verb)
 }
 
 /* Opens `path` in a fresh text slot. */
-static void open_in_new_slot(Editor *ed, const char *path, int readonly)
+int command_open_file(Editor *ed, const char *path, int readonly)
 {
     int slot = editor_alloc_text(ed);
     if (slot < 0) {
         editor_set_status(ed, "All %d text slots are in use", MAX_TEXTS);
-        return;
+        return 0;
     }
     int prev = ed->active;
     ed->active = slot;
+    if (!claim_lock(ed, path, &readonly)) {
+        editor_close_active(ed);
+        ed->active = prev;
+        editor_set_status(ed, "Open cancelled");
+        return 0;
+    }
     if (editor_load_file(ed, path) == 0) {
         editor_active(ed)->readonly = readonly;
         ed->other = prev;
-        editor_set_status(ed, "Opened: %s (%s)", path,
-                          encoding_name(editor_active(ed)->encoding));
+        editor_set_status(ed, "Opened: %s (%s)%s", path,
+                          encoding_name(editor_active(ed)->encoding),
+                          readonly ? " read only" : "");
     } else {
         TextBuffer *t = editor_active(ed);
         snprintf(t->filename, sizeof(t->filename), "%s", path);
@@ -102,6 +191,12 @@ static void open_in_new_slot(Editor *ed, const char *path, int readonly)
         ed->other = prev;
         editor_set_status(ed, "New file: %s", path);
     }
+    return 1;
+}
+
+static void open_in_new_slot(Editor *ed, const char *path, int readonly)
+{
+    command_open_file(ed, path, readonly);
 }
 
 /* ---------------- file menu commands ---------------- */
@@ -121,8 +216,9 @@ static void do_save(Editor *ed)
         editor_set_status(ed, "Save cancelled");
         return;
     }
-    int rc = block ? editor_save_block(ed, path, 0) : editor_save_file(ed, path);
-    editor_set_status(ed, rc == 0 ? "Saved: %s" : "Save failed: %s", path);
+    int rc = block ? editor_save_block(ed, path, 0) : save_checked(ed, path);
+    if (rc == -3) editor_set_status(ed, "Save cancelled: %s", path);
+    else editor_set_status(ed, rc == 0 ? "Saved: %s" : "Save failed: %s", path);
 }
 
 /* True when the Open window's input should hand over to the filer:
@@ -146,6 +242,7 @@ static void do_open(Editor *ed, int readonly)
     if (wants_filer(path)) {
         filer_run(ed, path);
         if (readonly) editor_active(ed)->readonly = 1;
+        command_check_external_changes(ed);
         return;
     }
     open_in_new_slot(ed, path, readonly);
@@ -237,6 +334,10 @@ static void do_rename(Editor *ed)
     snprintf(t->filename, sizeof(t->filename), "%s", path);
     t->has_filename = 1;
     t->modified = 1; /* renaming counts as a change, as in VZ */
+    /* The lock and the disk stamp belonged to the old name; the new one
+     * has neither until it is written. */
+    filelock_release(t);
+    fileinfo_clear_stamp(t);
     editor_set_status(ed, "Renamed to %s", path);
 }
 
@@ -305,6 +406,8 @@ static void do_dos_command(Editor *ed)
     input_next_key(&k);
     screen_resume();
     editor_set_status(ed, "Returned from the command line");
+    /* The command may well have been a build or a checkout. */
+    command_check_external_changes(ed);
 }
 
 /* ---------------- search & replace ---------------- */
@@ -453,6 +556,52 @@ static void do_set_encoding(Editor *ed)
     editor_set_status(ed, "Saving as %s", encoding_name(t->encoding));
 }
 
+/* ESC H: the files edited recently, newest first. Picking one opens it
+ * where it was left. */
+static void do_file_history(Editor *ed)
+{
+    int n = history_count();
+    if (n <= 0) { editor_set_status(ed, "No file history yet"); return; }
+    if (n > 16) n = 16;   /* what fits in a menu */
+
+    char labels[16][PATH_MAX_LEN];
+    const char *items[16];
+    for (int i = 0; i < n; i++) {
+        const char *p = history_path_at(i);
+        size_t line = 0;
+        history_lookup(p, &line, NULL, NULL);
+        snprintf(labels[i], sizeof(labels[i]), "%s:%zu", p, line + 1);
+        items[i] = labels[i];
+    }
+    int sel = prompt_menu("Recent files", items, n);
+    if (sel < 0) return;
+
+    char path[PATH_MAX_LEN];
+    snprintf(path, sizeof(path), "%s", history_path_at(sel));
+    command_open_file(ed, path, 0);
+}
+
+/* Ctrl+K H: tab stops for this file. VZ has one "ht" option; a modern
+ * tree mixes a Makefile that needs 8 with sources that want 4, so the
+ * width belongs to the text and not to the editor. */
+static void do_set_tab(Editor *ed)
+{
+    TextBuffer *t = editor_active(ed);
+    char s[16];
+    snprintf(s, sizeof(s), "%d", t->tab_width);
+    if (!prompt_line("Tab width for this file: ", s, sizeof(s), NULL) || !s[0])
+        return;
+    long n = strtol(s, NULL, 10);
+    if (n < 1 || n > 64) {
+        editor_set_status(ed, "Tab width must be between 1 and 64");
+        return;
+    }
+    t->tab_width = (int)n;
+    text_apply_tab_width(t);
+    editor_set_status(ed, "Tab width %d for %s", t->tab_width,
+                      t->has_filename ? t->filename : "this text");
+}
+
 /* Shift+F4: move the split divider with the arrow keys. */
 static void do_split_pos(Editor *ed)
 {
@@ -507,6 +656,7 @@ void command_file_menu(Editor *ed)
     static const char *const items[] = {
         "Filer     browse and open files",
         "Open      a file in a new window",
+        "History   a recently edited file",
         "Read only open",
         "New       file",
         "Close     this file",
@@ -523,7 +673,7 @@ void command_file_menu(Editor *ed)
     };
     static const Command cmds[] = {
         CMD_FILER,
-        CMD_FILE_OPEN, CMD_FILE_READ, CMD_FILE_NEW, CMD_FILE_CLOSE,
+        CMD_FILE_OPEN, CMD_FILE_HISTORY, CMD_FILE_READ, CMD_FILE_NEW, CMD_FILE_CLOSE,
         CMD_FILE_LOAD, CMD_FILE_SAVE, CMD_FILE_APPEND, CMD_FILE_INSERT,
         CMD_FILE_RENAME, CMD_FILE_DUP, CMD_FILE_REVERT, CMD_FILE_EXEC,
         CMD_FILE_CLOSEALL, CMD_FILE_QUIT,
@@ -560,7 +710,12 @@ void command_exec(Editor *ed, Command cmd, int arg)
     case CMD_FILE_EXEC:     do_dos_command(ed); return;
     case CMD_FILE_MENU:     command_file_menu(ed); return;
     case CMD_SET_ENCODING:  do_set_encoding(ed); return;
-    case CMD_FILER:         filer_run(ed, NULL); return;
+    case CMD_SET_TAB:       do_set_tab(ed); return;
+    case CMD_FILE_HISTORY:  do_file_history(ed); return;
+    case CMD_FILER:
+        filer_run(ed, NULL);
+        command_check_external_changes(ed);
+        return;
 
     case CMD_SEARCH_SET:    do_search_set(ed); return;
     case CMD_TITLE_SET:     do_title_set(ed); return;

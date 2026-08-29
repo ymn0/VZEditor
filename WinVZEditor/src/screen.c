@@ -284,6 +284,8 @@ static void render_pane(Editor *ed, TextBuffer *t, int x, int y, int w, int h,
                         int focused)
 {
     if (w <= 0 || h <= 0) return;
+    /* Each pane measures columns with its own file's tab stops. */
+    text_apply_tab_width(t);
     text_ensure_visible(t, h, w);
 
     for (int r = 0; r < h; r++) {
@@ -395,9 +397,6 @@ void screen_render(Editor *ed)
 
     if (!oth || ed->split == SPLIT_NONE) {
         render_pane(ed, act, 0, 0, g_cols, text_rows, 1);
-        cur_x = (int)(utf8_byte_to_col(&act->buf.lines[act->cur_line], act->cur_col)
-                      - act->left_col);
-        cur_y = (int)(act->cur_line - act->top_line);
     } else if (ed->split == SPLIT_H) {
         int div = ed->split_pos > 0 ? ed->split_pos : text_rows / 2;
         if (div < 1) div = 1;
@@ -413,9 +412,6 @@ void screen_render(Editor *ed)
 
         render_pane(ed, oth, 0, div + 1, g_cols, text_rows - div - 1, 0);
 
-        cur_x = (int)(utf8_byte_to_col(&act->buf.lines[act->cur_line], act->cur_col)
-                      - act->left_col);
-        cur_y = (int)(act->cur_line - act->top_line);
     } else { /* SPLIT_V */
         int div = ed->split_pos > 0 ? ed->split_pos : g_cols / 2;
         if (div < 4) div = 4;
@@ -426,11 +422,14 @@ void screen_render(Editor *ed)
             put_cell(div, r, frame_chars().v, g_attr_dim);
         render_pane(ed, oth, div + 1, 0, g_cols - div - 1, text_rows, 0);
 
-        cur_x = (int)(utf8_byte_to_col(&act->buf.lines[act->cur_line], act->cur_col)
-                      - act->left_col);
-        cur_y = (int)(act->cur_line - act->top_line);
     }
 
+    /* Drawing the other pane left strutil.c on that file's tab width;
+     * everything below is about the focused one. */
+    text_apply_tab_width(act);
+    cur_x = (int)(utf8_byte_to_col(&act->buf.lines[act->cur_line], act->cur_col)
+                  - act->left_col);
+    cur_y = (int)(act->cur_line - act->top_line);
     /* ---- status line ---- */
     char left[PATH_MAX_LEN + 128];
     char title[PATH_MAX_LEN + 32];
@@ -438,6 +437,8 @@ void screen_render(Editor *ed)
 
     const char *pmode = (ed->paging == PAGING_SEARCH) ? "S" :
                         (ed->paging == PAGING_PAGE) ? "P" : "C";
+    char tabs[16] = "";
+    if (act->tab_width != 8) snprintf(tabs, sizeof(tabs), " T%d", act->tab_width);
     const char *blk = "";
     {
         size_t l0, l1, c0, c1;
@@ -446,13 +447,14 @@ void screen_render(Editor *ed)
             blk = (bm == BLOCK_RECT) ? "[#]" : "[B]";
     }
 
-    snprintf(left, sizeof(left), " %s  %zu:%zu  %s %s%s%s%s",
+    snprintf(left, sizeof(left), " %s  %zu:%zu  %s %s%s%s%s%s",
              title,
              act->cur_line + 1,
              utf8_byte_to_col(&act->buf.lines[act->cur_line], act->cur_col) + 1,
              pmode,
              ed->insert_mode ? "INS" : "OVR",
              blk,
+             tabs,
              ed->recording ? " m" : "",
              ed->search_regex ? " RX" : "");
 

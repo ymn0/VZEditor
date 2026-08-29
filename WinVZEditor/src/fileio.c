@@ -10,6 +10,7 @@
  */
 #include "editor.h"
 #include "encoding.h"
+#include "fileinfo.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -122,6 +123,21 @@ static char *decode_file(const char *path, Encoding *enc_out, EolStyle *eol_out,
     return decode_file_as(path, NULL, enc_out, eol_out, len_out);
 }
 
+/* Puts the cursor at a remembered position, clamped to the text and to
+ * a character boundary - the file may have been rewritten since. */
+static void place_cursor(TextBuffer *t, size_t line, size_t col)
+{
+    if (t->buf.count == 0) { t->cur_line = t->cur_col = 0; return; }
+    if (line >= t->buf.count) line = t->buf.count - 1;
+    Line *l = &t->buf.lines[line];
+    if (col > l->len) col = l->len;
+    /* A byte offset from last time can land inside a character. */
+    col = grapheme_prev(l->text, l->len, grapheme_next(l->text, l->len, col));
+    if (col > l->len) col = l->len;
+    t->cur_line = line;
+    t->cur_col = col;
+}
+
 static int load_file_common(Editor *ed, const char *path, const Encoding *forced)
 {
     Encoding enc;
@@ -131,6 +147,18 @@ static int load_file_common(Editor *ed, const char *path, const Encoding *forced
     if (!u8) return -1;
 
     TextBuffer *t = editor_active(ed);
+
+    /* Re-reading the file already in this buffer (ESC U, a re-read with
+     * another encoding, a reload after an outside change) keeps the
+     * cursor where it is; opening a different file goes to where that
+     * file was last left. */
+    int same_file = t->has_filename && strcmp(t->filename, path) == 0;
+    size_t keep_line = t->cur_line, keep_col = t->cur_col;
+    if (!same_file && t->has_filename) {
+        history_record(t->filename, t->cur_line, t->cur_col, t->tab_width);
+        filelock_release(t);
+    }
+
     larr_free(&t->buf);
     larr_init(&t->buf);
     split_lines(&t->buf, 0, u8, len);
@@ -147,6 +175,20 @@ static int load_file_common(Editor *ed, const char *path, const Encoding *forced
     /* A file we have no write permission for opens read only, so the
      * first hint is not a failed save after an hour of editing. */
     t->readonly = !file_writable(path);
+    fileinfo_stamp(t);
+
+    size_t want_line = keep_line, want_col = keep_col;
+    if (!same_file) {
+        /* Come back to where this file was left, and to the tab width it
+         * was being edited with. */
+        want_line = want_col = 0;
+        int htab = 0;
+        if (history_lookup(path, &want_line, &want_col, &htab) &&
+            htab >= 1 && htab <= 64)
+            t->tab_width = htab;
+    }
+    place_cursor(t, want_line, want_col);
+    text_apply_tab_width(t);
     return 0;
 }
 
@@ -235,6 +277,8 @@ int editor_save_file(Editor *ed, const char *path)
     snprintf(t->filename, sizeof(t->filename), "%s", path);
     t->has_filename = 1;
     t->modified = 0;
+    /* The buffer now matches what is on disk again. */
+    fileinfo_stamp(t);
     return 0;
 }
 

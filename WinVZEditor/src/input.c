@@ -318,6 +318,7 @@ static Command lookup_ctrl_k(const KeyInput *k, int *arg_out)
     case 'T': return CMD_TITLE_SET;
     case 'F': return CMD_SPLIT_POS;
     case 'E': return CMD_SET_ENCODING;
+    case 'H': return CMD_SET_TAB;   /* VZ's "ht" option, per file */
     case '_': return CMD_MACRO_INSERT;
     default: break;
     }
@@ -351,6 +352,7 @@ static Command lookup_esc(const KeyInput *k, int *arg_out)
     case 'I': return CMD_FILE_INSERT;
     case 'X': return CMD_FILE_CLOSEALL;
     case 'F': return CMD_FILER;
+    case 'H': return CMD_FILE_HISTORY;
     case '@': return CMD_MACRO_EXEC;
     case ']': return CMD_TRIM_TRAILING;
     default: break;
@@ -398,7 +400,7 @@ void input_process(Editor *ed)
     /* Prefixes. */
     if (k.vk == VK_ESCAPE) {
         two_stroke(ed, "ESC- O)pen R)ead N)ew C)lose S)ave A)ppend Q)uit "
-                       "E)xec P)ath D)up U)ndo I)nsert X)all @)macro",
+                       "E)xec P)ath D)up U)ndo I)nsert H)istory X)all @)macro",
                    lookup_esc);
         return;
     }
@@ -410,7 +412,7 @@ void input_process(Editor *ed)
     }
     if (k.ctrl && k.vk == 'K') {
         two_stroke(ed, "Ctrl+K- K)opy C)paste Y)clear B)rect D)up R)eadonly "
-                       "Z)enhan T)itle F)split E)ncoding _)macro 0-4)mark",
+                       "Z)enhan T)itle F)split E)ncoding H)tab _)macro 0-4)mark",
                    lookup_ctrl_k);
         return;
     }

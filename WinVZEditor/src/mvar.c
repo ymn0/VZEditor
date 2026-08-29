@@ -160,11 +160,17 @@ static short g_cl(MacroVM *vm) { (void)vm; return 0; }
 static short g_cp(MacroVM *vm) { return (short)T(vm)->cur_col; }
 static short g_ct(MacroVM *vm) { return char_type(vm); }
 
-static short g_ht(MacroVM *vm) { return (short)vm->ed->tab_width; }
+/* ht reads and writes the tab width of the text being edited; it also
+ * becomes the default the next text starts with. */
+static short g_ht(MacroVM *vm)
+{
+    return (short)editor_active(vm->ed)->tab_width;
+}
 static void  s_ht(MacroVM *vm, short v)
 {
     if (v <= 0) return;
     vm->ed->tab_width = v;
+    editor_active(vm->ed)->tab_width = v;
     strutil_set_tab_width(v);   /* the column arithmetic uses this too */
 }
 

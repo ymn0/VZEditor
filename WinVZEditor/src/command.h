@@ -21,4 +21,14 @@ void command_file_menu(Editor *ed);
  * if the user cancelled. */
 int command_save_all_modified(Editor *ed, const char *verb);
 
+/* Opens `path` in a free text slot, claiming the advisory lock first
+ * and asking what to do when another editor already holds it. Returns 1
+ * when a text was opened. */
+int command_open_file(Editor *ed, const char *path, int readonly);
+
+/* Compares every open file against the disk and offers to re-read the
+ * ones that changed. Called after a shell command or the filer, either
+ * of which may have run a build or a checkout. */
+void command_check_external_changes(Editor *ed);
+
 #endif /* VZWIN_COMMAND_H */

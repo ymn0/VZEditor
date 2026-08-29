@@ -15,10 +15,18 @@
 #include "editor.h"
 #include "regex.h"
 #include "macrovm.h"
+#include "fileinfo.h"
+
+#ifdef _WIN32
+#include <sys/utime.h>
+#else
+#include <utime.h>
+#endif
 
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <time.h>
 
 static int g_fail;
 static int g_checks;
@@ -827,6 +835,273 @@ static void test_macro_relative(void)
     editor_free(&g_med);
 }
 
+/* ---------------- allocation failures ---------------- */
+
+/* A failed allocation used to be swallowed by the reserve helpers, and
+ * the caller then wrote past the buffer. These check the two things
+ * that matter now: the buffer is left exactly as it was, and the
+ * failure is visible. */
+static void test_alloc_failure(void)
+{
+    printf("allocation failures\n");
+    Editor ed;
+    editor_init(&ed);
+    char buf[512];
+
+    /* Exactly 16 bytes, so the line's capacity is full and the next
+     * insertion has to grow it. */
+    const char *src[] = { "0123456789abcdef", "second" };
+    load_lines(&ed, src, 2);
+    editor_clear_alloc_failed();
+
+    /* Typing a character. */
+    TextBuffer *t = editor_active(&ed);
+    t->cur_col = 3;
+    editor_test_alloc_fail_in(0);
+    editor_insert_codepoint(&ed, 'X');
+    editor_test_alloc_fail_in(-1);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "0123456789abcdef\nsecond", "a failed insert changes nothing");
+    ok_int((long)editor_active(&ed)->cur_col, 3, "the cursor did not move");
+    ok_int(editor_active(&ed)->modified, 0, "the text is not marked modified");
+    ok_int(editor_alloc_failed(), 1, "the failure is reported");
+    editor_clear_alloc_failed();
+
+    /* The same insertion succeeds once allocation works again. */
+    editor_insert_codepoint(&ed, 'X');
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "012X3456789abcdef\nsecond", "the retry goes through");
+    ok_int(editor_alloc_failed(), 0, "no failure was flagged");
+
+    /* Overwrite mode must not delete the character it cannot replace. */
+    load_lines(&ed, src, 2);
+    ed.insert_mode = 0;
+    editor_active(&ed)->cur_col = 3;
+    editor_test_alloc_fail_in(0);
+    editor_insert_codepoint(&ed, 'X');
+    editor_test_alloc_fail_in(-1);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "0123456789abcdef\nsecond",
+           "a failed overwrite keeps the old character");
+    ok_int(editor_alloc_failed(), 1, "the failed overwrite is reported");
+    editor_clear_alloc_failed();
+    ed.insert_mode = 1;
+
+    /* Splitting a line copies the tail before cutting it. */
+    load_lines(&ed, src, 2);
+    editor_active(&ed)->cur_col = 4;
+    editor_test_alloc_fail_in(0);
+    editor_insert_newline(&ed, 0);
+    editor_test_alloc_fail_in(-1);
+    dump(&ed, buf, sizeof(buf));
+    ok_str(buf, "0123456789abcdef\nsecond",
+           "a failed line split keeps the tail");
+    ok_int((long)editor_active(&ed)->cur_line, 0, "the cursor stayed on the line");
+    ok_int(editor_alloc_failed(), 1, "the failed split is reported");
+    editor_clear_alloc_failed();
+
+    editor_free(&ed);
+
+    /* larr_insert reports failure in either of its two allocations and
+     * leaves no half-built line behind. */
+    LineArray a;
+    larr_init(&a);
+    editor_test_alloc_fail_in(0);          /* the array itself */
+    ok_int(larr_insert(&a, 0, "abc", 3), 0, "larr_insert reports the failure");
+    editor_test_alloc_fail_in(-1);
+    ok_int((long)a.count, 0, "no line was added");
+    editor_clear_alloc_failed();
+
+    editor_test_alloc_fail_in(1);          /* the line body */
+    ok_int(larr_insert(&a, 0, "abc", 3), 0, "a failed line body is reported");
+    editor_test_alloc_fail_in(-1);
+    ok_int((long)a.count, 0, "the array is untouched");
+    editor_clear_alloc_failed();
+
+    ok_int(larr_insert(&a, 0, "abc", 3), 1, "insertion works again");
+    ok_int((long)a.count, 1, "the line is there");
+    larr_free(&a);
+}
+
+/* ---------------- per-file tab width ---------------- */
+
+/* The column arithmetic has one tab width, so what matters is that it
+ * always follows the text being looked at. */
+static void test_tab_width(void)
+{
+    printf("per-file tab width\n");
+    Editor ed;
+    editor_init(&ed);
+
+    const char *src[] = { "\tx" };
+    load_lines(&ed, src, 1);
+    TextBuffer *a = editor_active(&ed);
+    a->tab_width = 8;
+    a = editor_active(&ed);
+    ok_int((long)utf8_byte_to_col(&a->buf.lines[0], 1), 8,
+           "a tab reaches the 8-column stop");
+    ok_int((long)line_display_width(&a->buf.lines[0]), 9, "and the line is 9 wide");
+
+    a->tab_width = 4;
+    a = editor_active(&ed);
+    ok_int((long)utf8_byte_to_col(&a->buf.lines[0], 1), 4,
+           "the same line measures 4 with a 4-column tab");
+    ok_int((long)utf8_col_to_byte(&a->buf.lines[0], 4), 1,
+           "the reverse mapping follows too");
+
+    /* A second text keeps its own width, and switching to it switches
+     * the arithmetic. */
+    int slot = editor_alloc_text(&ed);
+    ok(slot > 0, "a second text opened");
+    editor_switch_text(&ed, slot);
+    TextBuffer *b = editor_active(&ed);
+    ok_int(b->tab_width, 8, "a new text starts at the editor default");
+    load_lines(&ed, src, 1);
+    b = editor_active(&ed);
+    ok_int((long)utf8_byte_to_col(&b->buf.lines[0], 1), 8,
+           "the second text still measures tabs as 8");
+
+    editor_switch_text(&ed, 0);
+    a = editor_active(&ed);
+    ok_int(a->tab_width, 4, "the first text kept its own width");
+    ok_int((long)utf8_byte_to_col(&a->buf.lines[0], 1), 4,
+           "and switching back switches the arithmetic back");
+
+    /* Drawing the other pane borrows the width and must not keep it. */
+    text_apply_tab_width(b);
+    ok_int(strutil_tab_width(), 8, "the other pane's width applies while drawing");
+    (void)editor_active(&ed);
+    ok_int(strutil_tab_width(), 4, "and the focused text takes it back");
+
+    editor_free(&ed);
+}
+
+/* ---------------- file state: stamps, locks, history ---------------- */
+
+static void write_file(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fputs(text, f);
+    fclose(f);
+}
+
+static void test_fileinfo(void)
+{
+    printf("file state\n");
+
+    const char *dir = getenv("VZ_TEST_DIR");
+    if (!dir) dir = ".";
+    char data[512], hist[512], lock[512];
+    snprintf(data, sizeof(data), "%s/vz_fileinfo_test.txt", dir);
+    snprintf(hist, sizeof(hist), "%s/vz_history_test", dir);
+    snprintf(lock, sizeof(lock), "%s/.vz_fileinfo_test.txt.vzlock", dir);
+    remove(data);
+    remove(hist);
+    remove(lock);
+
+    /* --- disk stamps --- */
+    write_file(data, "one\ntwo\n");
+
+    TextBuffer t;
+    memset(&t, 0, sizeof(t));
+    snprintf(t.filename, sizeof(t.filename), "%s", data);
+    t.has_filename = 1;
+
+    ok_int(fileinfo_changed(&t), 0, "without a stamp nothing looks changed");
+    fileinfo_stamp(&t);
+    ok_int(t.have_stamp, 1, "the file was stamped");
+    ok_int(fileinfo_changed(&t), 0, "an untouched file matches its stamp");
+
+    /* A rewrite of a different length is caught whatever the clock did. */
+    write_file(data, "one\ntwo\nthree\n");
+    ok_int(fileinfo_changed(&t), 1, "an outside rewrite is spotted");
+    fileinfo_stamp(&t);
+    ok_int(fileinfo_changed(&t), 0, "re-stamping settles it again");
+
+    /* A rewrite of the same length is caught by the timestamp. (Within
+     * one clock tick neither half can see it - that is why the check is
+     * a warning before overwriting and not a guarantee.) */
+    write_file(data, "ONE\nTWO\nTHREE\n");
+    struct utimbuf ub;
+    ub.actime = ub.modtime = (time_t)(t.disk_mtime - 3600);
+    ok_int(utime(data, &ub), 0, "the timestamp was moved back");
+    ok_int(fileinfo_changed(&t), 1, "a same-size rewrite is spotted too");
+
+    remove(data);
+    ok_int(fileinfo_changed(&t), 1, "a deleted file counts as changed");
+    write_file(data, "one\ntwo\n");
+
+    /* --- advisory lock --- */
+    TextBuffer a, b;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    char owner[128];
+
+    ok_int(filelock_acquire(&a, data, owner, sizeof(owner)), 1, "the lock is taken");
+    ok(a.lock_path[0] != 0, "the holder remembers its lock file");
+    ok_int(filelock_acquire(&b, data, owner, sizeof(owner)), 0,
+           "a second buffer is refused");
+    ok(strstr(owner, "vzwin") != NULL, "and is told who holds it");
+    ok_int(b.lock_path[0], 0, "the loser holds no lock");
+
+    filelock_release(&a);
+    ok_int(a.lock_path[0], 0, "releasing clears it");
+    ok_int(filelock_acquire(&b, data, owner, sizeof(owner)), 1,
+           "the lock can then be taken");
+    filelock_release(&b);
+    filelock_release(&b);   /* releasing twice must be harmless */
+
+    /* A lock left behind by an editor that crashed can be taken over. */
+    ok_int(filelock_acquire(&a, data, owner, sizeof(owner)), 1, "a lock is held");
+    a.lock_path[0] = 0;     /* as if that process had gone away */
+    ok_int(filelock_acquire(&b, data, owner, sizeof(owner)), 0,
+           "the stale lock still blocks");
+    ok_int(filelock_take_over(&b, data), 1, "it can be taken over");
+    ok(b.lock_path[0] != 0, "and is then held here");
+    filelock_release(&b);
+
+    /* --- history --- */
+    history_set_path(hist);
+    ok_int(history_count(), 0, "the history starts empty");
+
+    history_record("/tmp/alpha.c", 10, 3, 4);
+    history_record("/tmp/beta.c", 20, 0, 8);
+    ok_int(history_count(), 2, "two files recorded");
+    ok_str(history_path_at(0), "/tmp/beta.c", "the newest comes first");
+
+    size_t line = 0, col = 0;
+    int tabw = 0;
+    ok_int(history_lookup("/tmp/alpha.c", &line, &col, &tabw), 1, "a lookup hits");
+    ok_int((long)line, 10, "the line came back");
+    ok_int((long)col, 3, "the column came back");
+    ok_int(tabw, 4, "so did the tab width");
+    ok_int(history_lookup("/tmp/gamma.c", NULL, NULL, NULL), 0,
+           "an unknown file misses");
+
+    /* Re-recording moves the entry rather than duplicating it. */
+    history_record("/tmp/alpha.c", 99, 1, 2);
+    ok_int(history_count(), 2, "no duplicate was added");
+    ok_str(history_path_at(0), "/tmp/alpha.c", "it moved to the front");
+    history_lookup("/tmp/alpha.c", &line, NULL, NULL);
+    ok_int((long)line, 99, "with the new position");
+
+    /* It survives a round trip through the file. */
+    history_save();
+    history_set_path(hist);
+    ok_int(history_count(), 2, "the saved history reloads");
+    ok_str(history_path_at(0), "/tmp/alpha.c", "in the same order");
+    line = col = 0; tabw = 0;
+    history_lookup("/tmp/beta.c", &line, &col, &tabw);
+    ok_int((long)line, 20, "with the positions intact");
+    ok_int(tabw, 8, "and the tab width");
+
+    history_set_path(NULL);
+    remove(data);
+    remove(hist);
+    remove(lock);
+}
+
 int main(void)
 {
     test_regex();
@@ -840,6 +1115,9 @@ int main(void)
     test_macro_expr();
     test_macro_commands();
     test_macro_relative();
+    test_alloc_failure();
+    test_tab_width();
+    test_fileinfo();
 
     printf("\n%d checks, %d failure(s)\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

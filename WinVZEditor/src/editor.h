@@ -107,12 +107,21 @@ typedef struct {
 
     Encoding encoding;
     EolStyle eol;
+    int tab_width;     /* per file: a Makefile and a .py want different */
 
     int mark_set[MARK_COUNT];
     size_t mark_line[MARK_COUNT];
     size_t mark_col[MARK_COUNT];
 
     size_t last_line, last_col; /* previous cursor position (Ctrl+Q P) */
+
+    /* What the file looked like on disk when it was last read or
+     * written, so an outside change can be spotted (fileinfo.c). */
+    long long disk_mtime;
+    long long disk_size;
+    int have_stamp;
+    /* The advisory lock file this buffer holds; empty when none. */
+    char lock_path[PATH_MAX_LEN];
 } TextBuffer;
 
 /* A keyboard macro: a body of macro-language text bound to a key. */
@@ -158,7 +167,7 @@ typedef enum {
     CMD_FILE_LOAD, CMD_FILE_SAVE, CMD_FILE_APPEND, CMD_FILE_QUIT,
     CMD_FILE_EXEC, CMD_FILE_RENAME, CMD_FILE_DUP, CMD_FILE_REVERT,
     CMD_FILE_INSERT, CMD_FILE_CLOSEALL, CMD_FILE_MENU, CMD_SET_ENCODING,
-    CMD_FILER,
+    CMD_FILER, CMD_SET_TAB, CMD_FILE_HISTORY,
     /* marks: CMD_MARK_SET/CMD_MARK_JUMP take the mark number as arg */
     CMD_MARK_SET, CMD_MARK_JUMP,
     /* macros */
@@ -201,7 +210,7 @@ typedef struct {
     char status_msg[256];
     int quit;
     int insert_mode;   /* 1 = insert, 0 = overwrite */
-    int tab_width;
+    int tab_width;     /* the default new texts start with */
     int no_kill_stack; /* ux: do not keep deleted text (Manual 11.7) */
     int backup;        /* keep a .bak copy when overwriting (VZ's Eb) */
     int last_cmd;      /* for CMD_REPEAT (Ctrl+[) */
@@ -211,24 +220,41 @@ typedef struct {
 /* --- Line / LineArray (editor.c) --- */
 void line_init(Line *l);
 void line_free(Line *l);
-void line_set(Line *l, const char *s, size_t len);
-void line_insert_bytes(Line *l, size_t at, const char *s, size_t n);
+/* The growing operations return 1 on success and 0 when memory ran
+ * out; on failure the line or array is left exactly as it was. */
+int  line_set(Line *l, const char *s, size_t len);
+int  line_insert_bytes(Line *l, size_t at, const char *s, size_t n);
 void line_delete_bytes(Line *l, size_t at, size_t n);
 /* Column-oriented helpers used by the rectangular block commands. */
 void line_delete_cols(Line *l, size_t c0, size_t c1);
-void line_insert_at_col(Line *l, size_t col, const char *s, size_t n);
+int  line_insert_at_col(Line *l, size_t col, const char *s, size_t n);
 
 void larr_init(LineArray *a);
 void larr_free(LineArray *a);
-void larr_insert(LineArray *a, size_t at, const char *s, size_t len);
+int  larr_insert(LineArray *a, size_t at, const char *s, size_t len);
 void larr_remove(LineArray *a, size_t at);
+
+/* Set when an allocation failed since the flag was last cleared. The
+ * main loop reports it, so a change that could not be applied is never
+ * silently lost. */
+int  editor_alloc_failed(void);
+void editor_clear_alloc_failed(void);
+/* Test hook: force the n-th following allocation to fail (-1 = off). */
+void editor_test_alloc_fail_in(int n);
 
 /* --- Lifecycle (editor.c) --- */
 void editor_init(Editor *ed);
 void editor_free(Editor *ed);
 void editor_set_status(Editor *ed, const char *fmt, ...);
+/* Returns the focused text. It also points the shared column
+ * arithmetic in strutil.c at that text's tab width, so every caller
+ * that reaches a buffer through here measures columns the way that file
+ * wants them measured. */
 TextBuffer *editor_active(Editor *ed);
 TextBuffer *editor_pane_other(Editor *ed); /* NULL when not split */
+/* Same, for code that holds a TextBuffer directly - the renderer needs
+ * it before it draws the pane that is not focused. */
+void text_apply_tab_width(const TextBuffer *t);
 
 /* --- Multi-file management (editor.c) --- */
 int  editor_alloc_text(Editor *ed);          /* -1 when all slots are used */

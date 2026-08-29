@@ -11,11 +11,42 @@
  */
 #include "editor.h"
 #include "regex.h"
+#include "fileinfo.h"
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* ---------------- allocation failures ---------------- */
+
+/* Growing a line or a line array is the one place where a failed
+ * allocation used to be swallowed: the reserve helpers returned early
+ * and the caller then memmove'd into a buffer that had not grown. Now a
+ * failure leaves the buffer untouched and raises a flag the main loop
+ * turns into a message, so a change is either applied in full or not at
+ * all and the user is told which. */
+static int g_alloc_failed;
+/* Test hook: -1 = never fail, otherwise the number of successful
+ * allocations left before the next one is forced to fail. */
+static int g_alloc_fail_in = -1;
+
+int editor_alloc_failed(void) { return g_alloc_failed; }
+void editor_clear_alloc_failed(void) { g_alloc_failed = 0; }
+void editor_test_alloc_fail_in(int n) { g_alloc_fail_in = n; }
+
+static void *try_realloc(void *p, size_t n)
+{
+    if (g_alloc_fail_in >= 0) {
+        if (g_alloc_fail_in == 0) { g_alloc_failed = 1; return NULL; }
+        g_alloc_fail_in--;
+    }
+    void *q = realloc(p, n);
+    if (!q) g_alloc_failed = 1;
+    return q;
+}
+
+static void *try_malloc(size_t n) { return try_realloc(NULL, n); }
 
 /* ---------------- Line ---------------- */
 
@@ -33,33 +64,37 @@ void line_free(Line *l)
     l->len = l->cap = 0;
 }
 
-static void line_reserve(Line *l, size_t need)
+/* Returns 1 when the line can hold `need` bytes. On failure the line is
+ * left exactly as it was. */
+static int line_reserve(Line *l, size_t need)
 {
-    if (need <= l->cap) return;
+    if (need <= l->cap) return 1;
     size_t newcap = l->cap ? l->cap * 2 : 16;
     while (newcap < need) newcap *= 2;
-    char *p = (char *)realloc(l->text, newcap);
-    if (!p) return;
+    char *p = (char *)try_realloc(l->text, newcap);
+    if (!p) return 0;
     l->text = p;
     l->cap = newcap;
+    return 1;
 }
 
-void line_set(Line *l, const char *s, size_t len)
+int line_set(Line *l, const char *s, size_t len)
 {
-    line_reserve(l, len);
-    if (len && l->text) memcpy(l->text, s, len);
+    if (!line_reserve(l, len)) return 0;
+    if (len) memcpy(l->text, s, len);
     l->len = len;
+    return 1;
 }
 
-void line_insert_bytes(Line *l, size_t at, const char *s, size_t n)
+int line_insert_bytes(Line *l, size_t at, const char *s, size_t n)
 {
-    if (n == 0) return;
+    if (n == 0) return 1;
     if (at > l->len) at = l->len;
-    line_reserve(l, l->len + n);
-    if (!l->text) return;
+    if (!line_reserve(l, l->len + n)) return 0;
     memmove(l->text + at + n, l->text + at, l->len - at);
     memcpy(l->text + at, s, n);
     l->len += n;
+    return 1;
 }
 
 void line_delete_bytes(Line *l, size_t at, size_t n)
@@ -83,15 +118,18 @@ void line_delete_cols(Line *l, size_t c0, size_t c1)
 /* Inserts at a display column, padding the line with spaces when it is
  * shorter than that column (Manual 4.6: pasting a rectangle past the
  * end of a line fills the gap with blanks). */
-void line_insert_at_col(Line *l, size_t col, const char *s, size_t n)
+int line_insert_at_col(Line *l, size_t col, const char *s, size_t n)
 {
     size_t w = line_display_width(l);
     if (w < col) {
         size_t pad = col - w;
+        /* Reserve the padding and the payload up front, so a failure
+         * does not leave the line half padded. */
+        if (!line_reserve(l, l->len + pad + n)) return 0;
         for (size_t i = 0; i < pad; i++) line_insert_bytes(l, l->len, " ", 1);
     }
     size_t at = utf8_col_to_byte(l, col);
-    line_insert_bytes(l, at, s, n);
+    return line_insert_bytes(l, at, s, n);
 }
 
 /* ---------------- LineArray ---------------- */
@@ -111,26 +149,33 @@ void larr_free(LineArray *a)
     a->count = a->cap = 0;
 }
 
-static void larr_reserve(LineArray *a, size_t need)
+static int larr_reserve(LineArray *a, size_t need)
 {
-    if (need <= a->cap) return;
+    if (need <= a->cap) return 1;
     size_t newcap = a->cap ? a->cap * 2 : 32;
     while (newcap < need) newcap *= 2;
-    Line *p = (Line *)realloc(a->lines, newcap * sizeof(Line));
-    if (!p) return;
+    Line *p = (Line *)try_realloc(a->lines, newcap * sizeof(Line));
+    if (!p) return 0;
     a->lines = p;
     a->cap = newcap;
+    return 1;
 }
 
-void larr_insert(LineArray *a, size_t at, const char *s, size_t len)
+int larr_insert(LineArray *a, size_t at, const char *s, size_t len)
 {
     if (at > a->count) at = a->count;
-    larr_reserve(a, a->count + 1);
-    if (!a->lines) return;
+    if (!larr_reserve(a, a->count + 1)) return 0;
+
+    /* The line body is allocated before the array is disturbed, so a
+     * failure here leaves the array with the same lines it had. */
+    Line nl;
+    line_init(&nl);
+    if (len && !line_set(&nl, s, len)) { line_free(&nl); return 0; }
+
     memmove(&a->lines[at + 1], &a->lines[at], (a->count - at) * sizeof(Line));
-    line_init(&a->lines[at]);
-    if (len) line_set(&a->lines[at], s, len);
+    a->lines[at] = nl;
     a->count++;
+    return 1;
 }
 
 void larr_remove(LineArray *a, size_t at)
@@ -145,6 +190,11 @@ void larr_remove(LineArray *a, size_t at)
 
 void editor_reset_text(TextBuffer *t)
 {
+    /* Whatever this slot held is gone, so its lock goes with it and its
+     * cursor position is remembered for next time. */
+    if (t->has_filename)
+        history_record(t->filename, t->cur_line, t->cur_col, t->tab_width);
+    filelock_release(t);
     larr_free(&t->buf);
     memset(t, 0, sizeof(*t));
     larr_init(&t->buf);
@@ -152,6 +202,7 @@ void editor_reset_text(TextBuffer *t)
     t->in_use = 1;
     t->encoding = ENC_UTF8;
     t->eol = EOL_CRLF;
+    t->tab_width = 8;
 }
 
 void editor_init(Editor *ed)
@@ -182,6 +233,13 @@ static void register_free(Register *r)
 
 void editor_free(Editor *ed)
 {
+    for (int i = 0; i < MAX_TEXTS; i++) {
+        TextBuffer *t = &ed->texts[i];
+        if (t->in_use && t->has_filename)
+            history_record(t->filename, t->cur_line, t->cur_col, t->tab_width);
+        filelock_release(t);
+    }
+    history_save();
     for (int i = 0; i < MAX_TEXTS; i++) larr_free(&ed->texts[i].buf);
     for (int i = 0; i <= ed->kill_stack_top; i++) register_free(&ed->kill_stack[i]);
     register_free(&ed->named_reg);
@@ -197,9 +255,19 @@ void editor_set_status(Editor *ed, const char *fmt, ...)
     va_end(ap);
 }
 
+void text_apply_tab_width(const TextBuffer *t)
+{
+    strutil_set_tab_width(t->tab_width > 0 ? t->tab_width : 8);
+}
+
 TextBuffer *editor_active(Editor *ed)
 {
-    return &ed->texts[ed->active];
+    TextBuffer *t = &ed->texts[ed->active];
+    /* Column arithmetic lives in strutil.c and has one tab width. Every
+     * path into a buffer comes through here, so pointing it at this
+     * text is enough to give each file its own tab stops. */
+    text_apply_tab_width(t);
+    return t;
 }
 
 TextBuffer *editor_pane_other(Editor *ed)
@@ -222,6 +290,8 @@ int editor_alloc_text(Editor *ed)
     for (int i = 0; i < MAX_TEXTS; i++) {
         if (!ed->texts[i].in_use) {
             editor_reset_text(&ed->texts[i]);
+            /* A new text starts at the editor-wide default. */
+            ed->texts[i].tab_width = ed->tab_width > 0 ? ed->tab_width : 8;
             return i;
         }
     }
@@ -231,6 +301,9 @@ int editor_alloc_text(Editor *ed)
 void editor_close_active(Editor *ed)
 {
     TextBuffer *t = editor_active(ed);
+    if (t->has_filename)
+        history_record(t->filename, t->cur_line, t->cur_col, t->tab_width);
+    filelock_release(t);
     larr_free(&t->buf);
     memset(t, 0, sizeof(*t));
     larr_init(&t->buf);
@@ -242,6 +315,7 @@ void editor_close_active(Editor *ed)
     }
     if (next < 0) {
         editor_reset_text(&ed->texts[0]);
+        ed->texts[0].tab_width = ed->tab_width > 0 ? ed->tab_width : 8;
         ed->active = 0;
         ed->other = -1;
         ed->split = SPLIT_NONE;
@@ -364,11 +438,18 @@ void editor_insert_codepoint(Editor *ed, int cp)
     char enc[4];
     int n = utf8_encode(cp, enc);
     Line *l = cur_line_ptr(ed);
-    if (!ed->insert_mode && t->cur_col < l->len) {
-        size_t nb = utf8_next(l->text, l->len, t->cur_col);
-        line_delete_bytes(l, t->cur_col, nb - t->cur_col);
+    /* Insert first and only then drop what is overwritten: if the
+     * allocation fails, nothing has been removed yet. */
+    if (!line_insert_bytes(l, t->cur_col, enc, (size_t)n)) return;
+    if (!ed->insert_mode) {
+        /* Overwriting replaces a whole cluster, so typing over a
+         * character does not leave its combining marks behind. */
+        size_t at = t->cur_col + (size_t)n;
+        if (at < l->len) {
+            size_t nb = grapheme_next(l->text, l->len, at);
+            line_delete_bytes(l, at, nb - at);
+        }
     }
-    line_insert_bytes(l, t->cur_col, enc, (size_t)n);
     t->cur_col += (size_t)n;
     t->want_col = utf8_byte_to_col(l, t->cur_col);
     t->modified = 1;
@@ -386,6 +467,7 @@ void editor_insert_text(Editor *ed, const char *s, size_t len)
         int n = utf8_decode(s, len, i, &cp);
         if (n <= 0) break;
         editor_insert_codepoint(ed, cp);
+        if (editor_alloc_failed()) break;
         i += (size_t)n;
     }
 }
@@ -395,12 +477,15 @@ void editor_insert_newline(Editor *ed, int before_cursor)
     if (!check_writable(ed)) return;
     TextBuffer *t = editor_active(ed);
     if (before_cursor) {
-        larr_insert(&t->buf, t->cur_line, NULL, 0);
+        if (!larr_insert(&t->buf, t->cur_line, NULL, 0)) return;
         t->cur_line++; /* keep the cursor on its original text */
     } else {
         Line *l = cur_line_ptr(ed);
         size_t taillen = l->len - t->cur_col;
-        larr_insert(&t->buf, t->cur_line + 1, l->text + t->cur_col, taillen);
+        /* The tail is copied to the new line before it is cut from this
+         * one, so a failed allocation loses nothing. */
+        if (!larr_insert(&t->buf, t->cur_line + 1, l->text + t->cur_col, taillen))
+            return;
         l = &t->buf.lines[t->cur_line]; /* may have been reallocated */
         line_delete_bytes(l, t->cur_col, taillen);
         t->cur_line++;
@@ -1121,7 +1206,7 @@ static char *capture_block(Editor *ed, int remove, size_t *out_len,
             total += l->len + 1;
         }
     }
-    char *out = (char *)malloc(total ? total : 1);
+    char *out = (char *)try_malloc(total ? total : 1);
     if (!out) { *out_len = 0; return NULL; }
 
     size_t o = 0;

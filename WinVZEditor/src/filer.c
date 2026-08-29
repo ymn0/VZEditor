@@ -881,20 +881,10 @@ static int open_selection(Editor *ed, FilerPane *p)
         DWORD a = GetFileAttributesA(path);
         if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) continue;
 
-        int slot = editor_alloc_text(ed);
-        if (slot < 0) {
-            editor_set_status(ed, "All %d text slots are in use", MAX_TEXTS);
-            break;
-        }
-        int prev = ed->active;
-        ed->active = slot;
-        if (editor_load_file(ed, path) == 0) {
-            ed->other = prev;
-            opened++;
-        } else {
-            editor_close_active(ed);
-            ed->active = prev;
-        }
+        /* Same path as the Open window, so a file another editor has
+         * open is caught here too. */
+        if (command_open_file(ed, path, 0)) opened++;
+        else if (editor_text_count(ed) >= MAX_TEXTS) break;
     }
     return opened;
 }

@@ -14,7 +14,7 @@
 #include "fileinfo.h"
 #include "filer.h"
 
-#include <windows.h>
+#include "platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -227,8 +227,8 @@ static int wants_filer(const char *path)
 {
     if (!path[0]) return 1;
     if (strchr(path, '*') || strchr(path, '?')) return 1;
-    DWORD a = GetFileAttributesA(path);
-    return (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY));
+    unsigned a = fs_attr(path);
+    return (a != VZ_FA_INVALID && (a & VZ_FA_DIR));
 }
 
 static void do_open(Editor *ed, int readonly)
@@ -395,8 +395,7 @@ static void do_dos_command(Editor *ed)
     if (cmd[0] == 0) {
         /* Bare Return runs the shell itself, as VZ's command line does;
          * "exit" comes back here. */
-        const char *sh = getenv("COMSPEC");
-        system(sh && *sh ? sh : "cmd.exe");
+        system(vz_shell());
     } else {
         system(cmd);
     }
@@ -613,14 +612,14 @@ static void do_split_pos(Editor *ed)
     for (;;) {
         screen_render(ed);
         KeyInput k;
-        if (!input_next_key(&k)) continue;
-        if (k.vk == VK_RETURN || k.vk == VK_ESCAPE) break;
+        if (!input_next_key(&k)) break;
+        if (k.vk == VZK_RETURN || k.vk == VZK_ESCAPE) break;
         if (ed->split == SPLIT_H) {
-            if (k.vk == VK_UP) editor_adjust_split(ed, -1);
-            else if (k.vk == VK_DOWN) editor_adjust_split(ed, 1);
+            if (k.vk == VZK_UP) editor_adjust_split(ed, -1);
+            else if (k.vk == VZK_DOWN) editor_adjust_split(ed, 1);
         } else {
-            if (k.vk == VK_LEFT) editor_adjust_split(ed, -1);
-            else if (k.vk == VK_RIGHT) editor_adjust_split(ed, 1);
+            if (k.vk == VZK_LEFT) editor_adjust_split(ed, -1);
+            else if (k.vk == VZK_RIGHT) editor_adjust_split(ed, 1);
         }
     }
     editor_set_status(ed, "");

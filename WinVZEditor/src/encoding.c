@@ -4,13 +4,10 @@
  */
 #include "encoding.h"
 
-#include <windows.h>
+#include "platform.h"
 #include <stdlib.h>
 #include <string.h>
 
-#define CP_SJIS  932
-#define CP_EUCJP 51932
-#define CP_JIS   50221
 
 /* Returns 1 if the whole buffer is well-formed UTF-8. An ASCII-only
  * file also passes, which is what we want: it is then read as UTF-8 and
@@ -59,60 +56,63 @@ static int looks_like_jis(const unsigned char *d, size_t len)
 }
 
 /* Shift-JIS and EUC-JP overlap, so neither can be recognised outright.
- * Parse the file as each and score it: a sequence that cannot occur in
- * one of them rules it out, and otherwise the encoding that explains
- * more of the double-byte runs wins. Returns -1 when impossible. */
-static long score_sjis(const unsigned char *d, size_t len)
+ * Parse the file as each: a sequence that cannot occur in one of them
+ * rules it out. When both parse, what separates them is the shape of
+ * the Shift-JIS reading - see encoding_detect below.
+ *
+ * Returns 0 when the buffer is not Shift-JIS at all; otherwise 1, with
+ * the counts of half-width katakana and of double-byte characters. */
+static int score_sjis(const unsigned char *d, size_t len,
+                      long *half_kana, long *dbl)
 {
-    long score = 0;
+    long kana = 0, two = 0;
     for (size_t i = 0; i < len; i++) {
         unsigned c = d[i];
         if (c < 0x80) continue;
-        if (c >= 0xA1 && c <= 0xDF) { score += 1; continue; }  /* half kana */
+        if (c >= 0xA1 && c <= 0xDF) { kana++; continue; }  /* half kana */
         if ((c >= 0x81 && c <= 0x9F) || (c >= 0xE0 && c <= 0xFC)) {
-            if (i + 1 >= len) return -1;
+            if (i + 1 >= len) return 0;
             unsigned t = d[i + 1];
-            if (t < 0x40 || t == 0x7F || t > 0xFC) return -1;
-            score += 2;
+            if (t < 0x40 || t == 0x7F || t > 0xFC) return 0;
+            two++;
             i++;
             continue;
         }
-        return -1;
+        return 0;
     }
-    return score;
+    *half_kana = kana;
+    *dbl = two;
+    return 1;
 }
 
-static long score_eucjp(const unsigned char *d, size_t len)
+/* 0 when the buffer is not EUC-JP; otherwise 1. */
+static int score_eucjp(const unsigned char *d, size_t len)
 {
-    long score = 0;
     for (size_t i = 0; i < len; i++) {
         unsigned c = d[i];
         if (c < 0x80) continue;
         if (c == 0x8E) {                       /* half-width kana */
-            if (i + 1 >= len) return -1;
-            if (d[i + 1] < 0xA1 || d[i + 1] > 0xDF) return -1;
-            score += 2;
+            if (i + 1 >= len) return 0;
+            if (d[i + 1] < 0xA1 || d[i + 1] > 0xDF) return 0;
             i++;
             continue;
         }
         if (c == 0x8F) {                       /* JIS X 0212 */
-            if (i + 2 >= len) return -1;
-            if (d[i + 1] < 0xA1 || d[i + 1] > 0xFE) return -1;
-            if (d[i + 2] < 0xA1 || d[i + 2] > 0xFE) return -1;
-            score += 3;
+            if (i + 2 >= len) return 0;
+            if (d[i + 1] < 0xA1 || d[i + 1] > 0xFE) return 0;
+            if (d[i + 2] < 0xA1 || d[i + 2] > 0xFE) return 0;
             i += 2;
             continue;
         }
         if (c >= 0xA1 && c <= 0xFE) {
-            if (i + 1 >= len) return -1;
-            if (d[i + 1] < 0xA1 || d[i + 1] > 0xFE) return -1;
-            score += 2;
+            if (i + 1 >= len) return 0;
+            if (d[i + 1] < 0xA1 || d[i + 1] > 0xFE) return 0;
             i++;
             continue;
         }
-        return -1;
+        return 0;
     }
-    return score;
+    return 1;
 }
 
 Encoding encoding_detect(const unsigned char *data, size_t len)
@@ -124,16 +124,25 @@ Encoding encoding_detect(const unsigned char *data, size_t len)
     if (looks_like_jis(data, len)) return ENC_JIS;
     if (is_valid_utf8(data, len)) return ENC_UTF8;
 
-    long sj = score_sjis(data, len);
-    long eu = score_eucjp(data, len);
-    if (sj < 0 && eu < 0) return ENC_SJIS;   /* neither fits; CP932 is the
-                                              * lenient choice */
-    if (eu < 0) return ENC_SJIS;
-    if (sj < 0) return ENC_EUCJP;
-    /* Both parse. EUC-JP uses the 0xA1-0xFE range for both bytes, which
-     * Shift-JIS reads as half-width kana followed by something else, so
-     * a tie goes to Shift-JIS - the encoding VZ's own files use. */
-    return (eu > sj) ? ENC_EUCJP : ENC_SJIS;
+    long sj_kana = 0, sj_dbl = 0;
+    int sj = score_sjis(data, len, &sj_kana, &sj_dbl);
+    int eu = score_eucjp(data, len);
+
+    if (!eu) return ENC_SJIS;    /* not EUC; CP932 is the lenient choice */
+    if (!sj) return ENC_EUCJP;
+
+    /* Both parse, which is common: EUC-JP puts both bytes in 0xA1-0xFE,
+     * and Shift-JIS reads most of that range as half-width katakana. So
+     * a Shift-JIS reading made mostly of half-width katakana is the
+     * tell-tale of an EUC-JP file being read wrongly - real Japanese
+     * text is overwhelmingly double-byte.
+     *
+     * A file that genuinely is nothing but half-width katakana is the
+     * one case this gets wrong, and it cannot be told apart at the byte
+     * level: those bytes are valid EUC-JP too. Ctrl+K E re-reads with a
+     * chosen encoding, which is the way out. */
+    if (sj_kana > sj_dbl) return ENC_EUCJP;
+    return ENC_SJIS;
 }
 
 size_t encoding_bom_size(const unsigned char *data, size_t len, Encoding enc)
@@ -148,17 +157,76 @@ size_t encoding_bom_size(const unsigned char *data, size_t len, Encoding enc)
     return 0;
 }
 
-/* Converts a UTF-16 code-unit array to a malloc'd UTF-8 string. */
-static char *wide_to_utf8(const WCHAR *w, int wlen, size_t *out_len)
+/* UTF-16 <-> UTF-8 is plain arithmetic, so it is done here rather than
+ * asked of the platform. Only the Japanese legacy code pages go through
+ * plat_mb_*. */
+static char *utf16_to_utf8(const unsigned char *data, size_t len, int big,
+                           size_t *out_len)
 {
-    int need = WideCharToMultiByte(CP_UTF8, 0, w, wlen, NULL, 0, NULL, NULL);
-    if (need < 0) return NULL;
-    char *out = (char *)malloc((size_t)need + 1);
+    size_t units = len / 2;
+    /* Worst case is 3 bytes per unit; a surrogate pair is 2 units and 4
+     * bytes, so this covers it. */
+    char *out = (char *)malloc(units * 3 + 1);
     if (!out) return NULL;
-    if (need > 0)
-        WideCharToMultiByte(CP_UTF8, 0, w, wlen, out, need, NULL, NULL);
-    out[need] = 0;
-    *out_len = (size_t)need;
+
+    size_t o = 0;
+    for (size_t i = 0; i < units; i++) {
+        unsigned a = data[i * 2], b = data[i * 2 + 1];
+        int u = big ? (int)((a << 8) | b) : (int)(a | (b << 8));
+        if (u >= 0xD800 && u <= 0xDBFF && i + 1 < units) {
+            unsigned c = data[i * 2 + 2], d = data[i * 2 + 3];
+            int lo = big ? (int)((c << 8) | d) : (int)(c | (d << 8));
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+                i++;
+            }
+        }
+        o += (size_t)utf8_encode(u, out + o);
+    }
+    out[o] = 0;
+    *out_len = o;
+    return out;
+}
+
+static unsigned char *utf8_to_utf16(const char *utf8, size_t len, int big,
+                                    size_t *out_len)
+{
+    /* One codepoint per byte at most, two UTF-16 units each, plus the
+     * BOM. */
+    unsigned char *out = (unsigned char *)malloc(2 + len * 4 + 2);
+    if (!out) return NULL;
+
+    size_t o = 0;
+    if (big) { out[o++] = 0xFE; out[o++] = 0xFF; }
+    else     { out[o++] = 0xFF; out[o++] = 0xFE; }
+
+    for (size_t i = 0; i < len;) {
+        int cp;
+        int n = utf8_decode(utf8, len, i, &cp);
+        if (n <= 0) break;
+        i += (size_t)n;
+
+        int units[2];
+        int nu = 1;
+        if (cp < 0x10000) {
+            units[0] = cp;
+        } else {
+            cp -= 0x10000;
+            units[0] = 0xD800 + (cp >> 10);
+            units[1] = 0xDC00 + (cp & 0x3FF);
+            nu = 2;
+        }
+        for (int k = 0; k < nu; k++) {
+            if (big) {
+                out[o++] = (unsigned char)(units[k] >> 8);
+                out[o++] = (unsigned char)(units[k] & 0xFF);
+            } else {
+                out[o++] = (unsigned char)(units[k] & 0xFF);
+                out[o++] = (unsigned char)(units[k] >> 8);
+            }
+        }
+    }
+    *out_len = o;
     return out;
 }
 
@@ -174,31 +242,11 @@ char *encoding_to_utf8(const unsigned char *data, size_t len, Encoding enc,
         return out;
     }
 
-    if (enc == ENC_UTF16LE || enc == ENC_UTF16BE) {
-        size_t units = len / 2;
-        WCHAR *w = (WCHAR *)malloc((units ? units : 1) * sizeof(WCHAR));
-        if (!w) return NULL;
-        for (size_t i = 0; i < units; i++) {
-            unsigned lo = data[i * 2], hi = data[i * 2 + 1];
-            w[i] = (enc == ENC_UTF16LE) ? (WCHAR)(lo | (hi << 8))
-                                        : (WCHAR)(hi | (lo << 8));
-        }
-        char *out = wide_to_utf8(w, (int)units, out_len);
-        free(w);
-        return out;
-    }
+    if (enc == ENC_UTF16LE || enc == ENC_UTF16BE)
+        return utf16_to_utf8(data, len, enc == ENC_UTF16BE, out_len);
 
-    /* Shift-JIS, EUC-JP or ISO-2022-JP, by code page. */
-    UINT cp = (enc == ENC_EUCJP) ? CP_EUCJP : (enc == ENC_JIS) ? CP_JIS : CP_SJIS;
-    int wlen = MultiByteToWideChar(cp, 0, (const char *)data, (int)len, NULL, 0);
-    if (wlen < 0) return NULL;
-    WCHAR *w = (WCHAR *)malloc((size_t)(wlen ? wlen : 1) * sizeof(WCHAR));
-    if (!w) return NULL;
-    if (wlen > 0)
-        MultiByteToWideChar(cp, 0, (const char *)data, (int)len, w, wlen);
-    char *out = wide_to_utf8(w, wlen, out_len);
-    free(w);
-    return out;
+    /* Shift-JIS, EUC-JP or ISO-2022-JP. */
+    return plat_mb_to_utf8(data, len, enc, out_len);
 }
 
 unsigned char *encoding_from_utf8(const char *utf8, size_t len, Encoding enc,
@@ -214,45 +262,11 @@ unsigned char *encoding_from_utf8(const char *utf8, size_t len, Encoding enc,
         return out;
     }
 
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, (int)len, NULL, 0);
-    if (wlen < 0) return NULL;
-    WCHAR *w = (WCHAR *)malloc((size_t)(wlen ? wlen : 1) * sizeof(WCHAR));
-    if (!w) return NULL;
-    if (wlen > 0) MultiByteToWideChar(CP_UTF8, 0, utf8, (int)len, w, wlen);
+    if (enc == ENC_UTF16LE || enc == ENC_UTF16BE)
+        return utf8_to_utf16(utf8, len, enc == ENC_UTF16BE, out_len);
 
-    if (enc == ENC_UTF16LE || enc == ENC_UTF16BE) {
-        size_t total = 2 + (size_t)wlen * 2;
-        unsigned char *out = (unsigned char *)malloc(total);
-        if (!out) { free(w); return NULL; }
-        if (enc == ENC_UTF16LE) { out[0] = 0xFF; out[1] = 0xFE; }
-        else { out[0] = 0xFE; out[1] = 0xFF; }
-        for (int i = 0; i < wlen; i++) {
-            unsigned v = (unsigned)w[i];
-            if (enc == ENC_UTF16LE) {
-                out[2 + i * 2] = (unsigned char)(v & 0xFF);
-                out[2 + i * 2 + 1] = (unsigned char)(v >> 8);
-            } else {
-                out[2 + i * 2] = (unsigned char)(v >> 8);
-                out[2 + i * 2 + 1] = (unsigned char)(v & 0xFF);
-            }
-        }
-        free(w);
-        *out_len = total;
-        return out;
-    }
-
-    /* Characters the target encoding cannot represent become '?', which
-     * is what the Windows conversion does by default. */
-    UINT ocp = (enc == ENC_EUCJP) ? CP_EUCJP : (enc == ENC_JIS) ? CP_JIS : CP_SJIS;
-    int need = WideCharToMultiByte(ocp, 0, w, wlen, NULL, 0, NULL, NULL);
-    if (need < 0) { free(w); return NULL; }
-    unsigned char *out = (unsigned char *)malloc((size_t)(need ? need : 1));
-    if (!out) { free(w); return NULL; }
-    if (need > 0)
-        WideCharToMultiByte(ocp, 0, w, wlen, (char *)out, need, NULL, NULL);
-    free(w);
-    *out_len = (size_t)need;
-    return out;
+    /* Characters the target encoding cannot represent become '?'. */
+    return plat_utf8_to_mb(utf8, len, enc, out_len);
 }
 
 const char *encoding_name(Encoding enc)
@@ -290,7 +304,7 @@ int encoding_from_name(const char *name, Encoding *out)
         { "utf-16be",  ENC_UTF16BE },
     };
     for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
-        if (_stricmp(name, tbl[i].n) == 0) { *out = tbl[i].e; return 1; }
+        if (vz_stricmp(name, tbl[i].n) == 0) { *out = tbl[i].e; return 1; }
     }
     return 0;
 }

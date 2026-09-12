@@ -16,6 +16,7 @@
 #include "regex.h"
 #include "macrovm.h"
 #include "fileinfo.h"
+#include "encoding.h"
 
 #ifdef _WIN32
 #include <sys/utime.h>
@@ -1102,6 +1103,88 @@ static void test_fileinfo(void)
     remove(lock);
 }
 
+/* ---------------- encodings ---------------- */
+
+/* Detection is pure byte logic and runs anywhere; the conversion goes
+ * through the platform backend (Windows code pages, or iconv), so this
+ * exercises that too. */
+static void test_encoding(void)
+{
+    printf("encodings\n");
+
+    /* "\u65e5\u672c\u8a9e" in each encoding, written as bytes so the test does not
+     * depend on the encoding of this source file. */
+    static const unsigned char sjis[]  = { 0x93,0xfa, 0x96,0x7b, 0x8c,0xea };
+    static const unsigned char eucjp[] = { 0xc6,0xfc, 0xcb,0xdc, 0xb8,0xec };
+    static const unsigned char utf8[]  = { 0xe6,0x97,0xa5, 0xe6,0x9c,0xac,
+                                           0xe8,0xaa,0x9e };
+    static const unsigned char utf8bom[] = { 0xef,0xbb,0xbf, 'a' };
+    static const unsigned char u16le[] = { 0xff,0xfe, 'a',0 };
+    static const unsigned char u16be[] = { 0xfe,0xff, 0,'a' };
+    /* ISO-2022-JP: ESC $ B ... ESC ( B */
+    static const unsigned char jis[] = { 0x1b,'$','B', 0x46,0x7c, 0x1b,'(','B' };
+
+    ok_int(encoding_detect(utf8bom, sizeof(utf8bom)), ENC_UTF8_BOM, "UTF-8 BOM");
+    ok_int(encoding_detect(u16le, sizeof(u16le)), ENC_UTF16LE, "UTF-16LE BOM");
+    ok_int(encoding_detect(u16be, sizeof(u16be)), ENC_UTF16BE, "UTF-16BE BOM");
+    ok_int(encoding_detect(jis, sizeof(jis)), ENC_JIS, "ISO-2022-JP escapes");
+    ok_int(encoding_detect(utf8, sizeof(utf8)), ENC_UTF8, "valid UTF-8");
+    ok_int(encoding_detect((const unsigned char *)"plain ascii", 11), ENC_UTF8,
+           "ASCII reads as UTF-8");
+
+    /* The two that overlap. Both byte strings parse as either encoding,
+     * so this is the case the half-width-katakana rule decides. */
+    ok_int(encoding_detect(sjis, sizeof(sjis)), ENC_SJIS, "Shift-JIS");
+    ok_int(encoding_detect(eucjp, sizeof(eucjp)), ENC_EUCJP, "EUC-JP");
+
+    /* Round trips through the platform converter. */
+    struct { const unsigned char *raw; size_t len; Encoding enc; const char *what; }
+    cases[] = {
+        { sjis,  sizeof(sjis),  ENC_SJIS,  "Shift-JIS" },
+        { eucjp, sizeof(eucjp), ENC_EUCJP, "EUC-JP" },
+        { jis,   sizeof(jis),   ENC_JIS,   "ISO-2022-JP" },
+        { utf8,  sizeof(utf8),  ENC_UTF8,  "UTF-8" },
+        { u16le, sizeof(u16le), ENC_UTF16LE, "UTF-16LE" },
+        { u16be, sizeof(u16be), ENC_UTF16BE, "UTF-16BE" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t bom = encoding_bom_size(cases[i].raw, cases[i].len, cases[i].enc);
+        size_t u8len = 0;
+        char *u8 = encoding_to_utf8(cases[i].raw + bom, cases[i].len - bom,
+                                    cases[i].enc, &u8len);
+        char what[64];
+        snprintf(what, sizeof(what), "%s decodes", cases[i].what);
+        ok(u8 != NULL, what);
+        if (!u8) continue;
+
+        size_t backlen = 0;
+        unsigned char *back = encoding_from_utf8(u8, u8len, cases[i].enc, &backlen);
+        snprintf(what, sizeof(what), "%s comes back byte for byte", cases[i].what);
+        ok(back != NULL && backlen == cases[i].len &&
+           memcmp(back, cases[i].raw, backlen) == 0, what);
+        free(back);
+        free(u8);
+    }
+
+    /* The three Japanese encodings must all decode to the same text. */
+    size_t la = 0, lb = 0;
+    char *a = encoding_to_utf8(sjis, sizeof(sjis), ENC_SJIS, &la);
+    char *b = encoding_to_utf8(eucjp, sizeof(eucjp), ENC_EUCJP, &lb);
+    ok(a && b && la == lb && memcmp(a, b, la) == 0,
+       "Shift-JIS and EUC-JP decode to the same characters");
+    ok(a && la == sizeof(utf8) && memcmp(a, utf8, la) == 0,
+       "and that text is the expected UTF-8");
+    free(a);
+    free(b);
+
+    /* Names, both ways. */
+    Encoding e;
+    ok(encoding_from_name("euc-jp", &e) && e == ENC_EUCJP, "name -> EUC-JP");
+    ok(encoding_from_name("CP932", &e) && e == ENC_SJIS, "name -> Shift-JIS");
+    ok(!encoding_from_name("klingon", &e), "an unknown name is refused");
+    ok_str(encoding_name(ENC_JIS), "ISO-2022-JP", "ISO-2022-JP has a name");
+}
+
 int main(void)
 {
     test_regex();
@@ -1118,6 +1201,7 @@ int main(void)
     test_alloc_failure();
     test_tab_width();
     test_fileinfo();
+    test_encoding();
 
     printf("\n%d checks, %d failure(s)\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

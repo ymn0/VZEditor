@@ -9,7 +9,7 @@
 #include "command.h"
 #include "filer.h"
 
-#include <windows.h>
+#include "platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -108,7 +108,9 @@ static void mvm_format(MacroVM *vm, const char *fmt, const short *arg, int nargs
                 tmp[t++] = item[(size_t)lead + i];
             }
             tmp[t] = 0;
-            snprintf(item, sizeof(item), "%s", tmp);
+            /* The separators can push the number past the field; the
+             * caller's width is what decides, so it is cut here. */
+            snprintf(item, sizeof(item), "%.*s", (int)sizeof(item) - 1, tmp);
         }
 
         size_t ilen = strlen(item);
@@ -190,7 +192,7 @@ static int basic_func(MacroVM *vm, int c, const char *s, size_t len, size_t *pos
         return 1;
     }
     case 'b':    /* Beep */
-        Beep(880, na ? (unsigned)(a[0] * 1000 / 60) : 100);
+        vz_beep(na ? (int)(a[0] * 1000 / 60) : 100);
         return 1;
     case 'c': {  /* Char input */
         KeyInput k;
@@ -297,7 +299,7 @@ static int basic_func(MacroVM *vm, int c, const char *s, size_t len, size_t *pos
     case 'v':    /* Video: cursor on/off */
         return 1;
     case 'w':    /* Wait */
-        if (na) Sleep((DWORD)(a[0] * 1000 / 60));
+        if (na) vz_sleep_ms((int)(a[0] * 1000 / 60));
         return 1;
     case 'x': {  /* locate X */
         if (na) {
@@ -401,7 +403,7 @@ static int ext_func(MacroVM *vm, int grp, int fn, const char *s, size_t len,
             vm->r = (na >= 2 && strcmp(dptr(vm, a[0]), dptr(vm, a[1])) == 0) ? 0 : 1;
             return 1;
         case 'i':  /* strIcmp */
-            vm->r = (na >= 2 && _stricmp(dptr(vm, a[0]), dptr(vm, a[1])) == 0) ? 0 : 1;
+            vm->r = (na >= 2 && vz_stricmp(dptr(vm, a[0]), dptr(vm, a[1])) == 0) ? 0 : 1;
             return 1;
         case 'f': { /* strchr */
             if (na >= 2) {
@@ -427,7 +429,7 @@ static int ext_func(MacroVM *vm, int grp, int fn, const char *s, size_t len,
                 vm->r = 0;
                 if (nl == 0) vm->r = a[0];
                 else for (size_t i = 0; hay[i]; i++) {
-                    if (_strnicmp(hay + i, needle, nl) == 0) {
+                    if (vz_strnicmp(hay + i, needle, nl) == 0) {
                         vm->r = (short)(a[0] + (short)i);
                         break;
                     }

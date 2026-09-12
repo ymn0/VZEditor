@@ -1,7 +1,7 @@
 /*
- * main.c - entry point for the native Windows VZ Editor port.
+ * main.c - entry point.
  *
- * Usage: vzwin.exe [-r] [-x] [-i] [+macrofile] [file ...]
+ * Usage: vz [-r] [-x] [-i] [-a] [+macrofile] [file ...]
  *   -r  open the files read only
  *   -x  treat search strings as regular expressions
  *   -i  ignore case when searching
@@ -18,8 +18,8 @@
 #include "command.h"
 #include "fileinfo.h"
 #include "macrovm.h"
+#include "platform.h"
 
-#include <windows.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -48,18 +48,6 @@ static void redraw_editor(void)
 
 int main(int argc, char **argv)
 {
-    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
-    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-
-    DWORD orig_in_mode = 0, orig_out_mode = 0;
-    GetConsoleMode(hIn, &orig_in_mode);
-    GetConsoleMode(hOut, &orig_out_mode);
-
-    /* Raw input: no line buffering or echo, and no Ctrl+C signal - VZ
-     * binds Ctrl+C itself (Manual appendix #36). */
-    SetConsoleMode(hIn, ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS);
-    SetConsoleMode(hOut, orig_out_mode | ENABLE_PROCESSED_OUTPUT);
-
     Editor ed;
     editor_init(&ed);
     mvm_init(mvm_get(), &ed);
@@ -135,8 +123,5 @@ int main(int argc, char **argv)
 
     screen_shutdown();
     editor_free(&ed);
-
-    SetConsoleMode(hIn, orig_in_mode);
-    SetConsoleMode(hOut, orig_out_mode);
     return 0;
 }

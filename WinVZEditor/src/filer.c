@@ -6,8 +6,9 @@
 #include "input.h"
 #include "prompt.h"
 #include "command.h"
+#include "platform.h"
 
-#include <windows.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,7 +18,7 @@ static Filer g_filer;
 /* Selection carried over for the &Fg / &Fn macro functions. */
 #define POOL_MAX 4096
 static char g_pool[POOL_MAX][FILER_MAX_PATH];
-static unsigned long g_pool_attr[POOL_MAX];
+static unsigned g_pool_attr[POOL_MAX];
 static int g_pool_count;
 
 /* ---------------- path helpers ---------------- */
@@ -27,7 +28,7 @@ static void path_ensure_sep(char *p, size_t cap)
     size_t n = strlen(p);
     if (n == 0) return;
     if (p[n - 1] == '\\' || p[n - 1] == '/') return;
-    if (n + 2 < cap) { p[n] = '\\'; p[n + 1] = 0; }
+    if (n + 2 < cap) { p[n] = fs_sep(); p[n + 1] = 0; }
 }
 
 static void path_join(char *out, size_t cap, const char *dir, const char *name)
@@ -46,8 +47,10 @@ static int path_up(char *path)
     if (n == 0) return 0;
     size_t cut = n;
     while (cut > 0 && path[cut - 1] != '\\' && path[cut - 1] != '/') cut--;
-    if (cut <= 2) {                 /* "C:\" - already the root */
-        if (n <= 2) return 0;
+    /* Stop at the root: "C:\" on Windows, "/" on a POSIX system. */
+    size_t rootlen = fs_case_insensitive() ? 2 : 0;
+    if (cut <= rootlen + 1) {
+        if (n <= rootlen + 1) return 0;
         path[cut] = 0;
         return 1;
     }
@@ -105,7 +108,7 @@ static int cmp_entries(const void *a, const void *b)
     int s = g_filer.sort;
     if (s & FSORT_EXT) {
         const char *xe = strrchr(x->name, '.'), *ye = strrchr(y->name, '.');
-        int c = _stricmp(xe ? xe : "", ye ? ye : "");
+        int c = vz_stricmp(xe ? xe : "", ye ? ye : "");
         if (c) return c;
     }
     if (s & FSORT_NEW) {
@@ -120,7 +123,7 @@ static int cmp_entries(const void *a, const void *b)
     if (s & FSORT_SMALL) {
         if (x->size != y->size) return (x->size > y->size) ? 1 : -1;
     }
-    return _stricmp(x->name, y->name);
+    return vz_stricmp(x->name, y->name);
 }
 
 static void pane_free(FilerPane *p)
@@ -152,7 +155,7 @@ static int ext_is_text(const char *name)
     const char *e = strrchr(name, '.');
     if (!e) return 0;
     for (size_t i = 0; i < sizeof(text_ext) / sizeof(text_ext[0]); i++)
-        if (_stricmp(e, text_ext[i]) == 0) return 1;
+        if (vz_stricmp(e, text_ext[i]) == 0) return 1;
     return 0;
 }
 
@@ -161,56 +164,42 @@ static void pane_read(FilerPane *p)
     pane_free(p);
     p->cursor = p->top = 0;
 
-    char pat[FILER_MAX_PATH];
-    snprintf(pat, sizeof(pat), "%s", p->path);
-    path_ensure_sep(pat, sizeof(pat));
-    size_t n = strlen(pat);
-    snprintf(pat + n, sizeof(pat) - n, "*");
+    FsDir *d = fs_open(p->path);
+    if (d) {
+        FsEntry fe;
+        while (fs_next(d, &fe)) {
+            if (strcmp(fe.name, ".") == 0) continue;
 
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pat, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (strcmp(fd.cFileName, ".") == 0) continue;
-
-            int is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            int is_dotdot = strcmp(fd.cFileName, "..") == 0;
+            int is_dir = (fe.attr & VZ_FA_DIR) != 0;
+            int is_dotdot = strcmp(fe.name, "..") == 0;
 
             if (!is_dir) {
-                if (!wild_match(fd.cFileName, p->mask)) continue;
-                if ((g_filer.maskbits & FMASK_TEXT) && !ext_is_text(fd.cFileName))
+                if (!wild_match(fe.name, p->mask)) continue;
+                if ((g_filer.maskbits & FMASK_TEXT) && !ext_is_text(fe.name))
                     continue;
-                if ((g_filer.maskbits & FMASK_BINARY) && ext_is_text(fd.cFileName))
+                if ((g_filer.maskbits & FMASK_BINARY) && ext_is_text(fe.name))
                     continue;
-                if ((g_filer.maskbits & FMASK_ARCHIVE) &&
-                    !(fd.dwFileAttributes & FILE_ATTRIBUTE_ARCHIVE))
+                if ((g_filer.maskbits & FMASK_ARCHIVE) && !(fe.attr & VZ_FA_ARCHIVE))
                     continue;
             }
             if (!is_dotdot && !(g_filer.maskbits & FMASK_HIDDEN) &&
-                (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)))
+                (fe.attr & (VZ_FA_HIDDEN | VZ_FA_SYSTEM)))
                 continue;
 
             FileEntry e;
             memset(&e, 0, sizeof(e));
-            snprintf(e.name, sizeof(e.name), "%s", fd.cFileName);
-            e.attr = fd.dwFileAttributes;
+            snprintf(e.name, sizeof(e.name), "%s", fe.name);
+            e.attr = fe.attr;
             e.is_dir = is_dir;
-            e.size = ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-            e.mtime = ((unsigned long long)fd.ftLastWriteTime.dwHighDateTime << 32) |
-                      fd.ftLastWriteTime.dwLowDateTime;
+            e.size = fe.size;
+            e.mtime = fe.mtime;
             pane_add(p, &e);
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+        }
+        fs_close(d);
     }
 
     if (p->count > 1) qsort(p->files, p->count, sizeof(FileEntry), cmp_entries);
 
-    ULARGE_INTEGER freeb;
-    char root[FILER_MAX_PATH];
-    snprintf(root, sizeof(root), "%s", p->path);
-    path_ensure_sep(root, sizeof(root));
-    if (GetDiskFreeSpaceExA(root, &freeb, NULL, NULL)) p->free_bytes = freeb.QuadPart;
-    else p->free_bytes = 0;
 }
 
 static FilerPane *active_pane(void) { return &g_filer.pane[g_filer.active]; }
@@ -303,20 +292,22 @@ static void fmt_entry(FilerPane *p, size_t i, int width, char *out, size_t cap)
     if (e->is_dir) snprintf(sz, sizeof(sz), "<DIR>");
     else fmt_size(e->size, sz, sizeof(sz));
 
-    FILETIME ft;
-    ft.dwLowDateTime = (DWORD)(e->mtime & 0xFFFFFFFF);
-    ft.dwHighDateTime = (DWORD)(e->mtime >> 32);
-    SYSTEMTIME st;
-    char when[24] = "";
-    if (FileTimeToSystemTime(&ft, &st))
+    char when[40] = "";
+    time_t tt = (time_t)e->mtime;
+    struct tm tmv;
+    struct tm *lt = localtime(&tt);
+    if (lt) {
+        tmv = *lt;
         snprintf(when, sizeof(when), "%02d-%02d-%02d %02d:%02d",
-                 st.wYear % 100, st.wMonth, st.wDay, st.wHour, st.wMinute);
+                 (tmv.tm_year + 1900) % 100, tmv.tm_mon + 1, tmv.tm_mday,
+                 tmv.tm_hour, tmv.tm_min);
+    }
 
     char attr[5];
-    attr[0] = (e->attr & FILE_ATTRIBUTE_READONLY) ? 'R' : '-';
-    attr[1] = (e->attr & FILE_ATTRIBUTE_HIDDEN) ? 'H' : '-';
-    attr[2] = (e->attr & FILE_ATTRIBUTE_SYSTEM) ? 'S' : '-';
-    attr[3] = (e->attr & FILE_ATTRIBUTE_ARCHIVE) ? 'A' : '-';
+    attr[0] = (e->attr & VZ_FA_READONLY) ? 'R' : '-';
+    attr[1] = (e->attr & VZ_FA_HIDDEN) ? 'H' : '-';
+    attr[2] = (e->attr & VZ_FA_SYSTEM) ? 'S' : '-';
+    attr[3] = (e->attr & VZ_FA_ARCHIVE) ? 'A' : '-';
     attr[4] = 0;
 
     int namew = width - 32;
@@ -328,16 +319,16 @@ static void fmt_entry(FilerPane *p, size_t i, int width, char *out, size_t cap)
 
 static void draw_pane(FilerPane *p, int x, int y, int w, int h, int focused)
 {
-    char line[512];
+    char line[FILER_MAX_PATH + 64];
 
     /* Title: the directory, reversed when it is the current directory. */
     char cur[FILER_MAX_PATH];
-    GetCurrentDirectoryA(sizeof(cur), cur);
+    if (!fs_getcwd(cur, sizeof(cur))) cur[0] = 0;
     path_ensure_sep(cur, sizeof(cur));
     char here[FILER_MAX_PATH];
     snprintf(here, sizeof(here), "%s", p->path);
     path_ensure_sep(here, sizeof(here));
-    int is_cwd = (_stricmp(cur, here) == 0);
+    int is_cwd = (vz_stricmp(cur, here) == 0);
 
     snprintf(line, sizeof(line), "%s%s", is_cwd ? "*" : " ", p->path);
     screen_filer_text(x, y, w, line, is_cwd ? 2 : (focused ? 1 : 0));
@@ -369,7 +360,7 @@ static void draw_pane(FilerPane *p, int x, int y, int w, int h, int focused)
         fmt_size(pane_selected_size(p), sz, sizeof(sz));
         snprintf(line, sizeof(line), "%zu selected  %s", sel, sz);
     } else {
-        fmt_size(p->free_bytes, sz, sizeof(sz));
+        fmt_size((unsigned long long)fs_free_space(p->path), sz, sizeof(sz));
         snprintf(line, sizeof(line), "%zu files  %s free", p->count, sz);
     }
     screen_filer_text(x, y + h - 1, w, line, 1);
@@ -416,50 +407,42 @@ static void filer_draw(Editor *ed)
 /* Recursively removes a directory tree. */
 static int remove_tree(const char *dir)
 {
-    char pat[FILER_MAX_PATH];
-    snprintf(pat, sizeof(pat), "%s\\*", dir);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pat, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0)
-                continue;
+    FsDir *d = fs_open(dir);
+    if (d) {
+        FsEntry fe;
+        while (fs_next(d, &fe)) {
+            if (strcmp(fe.name, ".") == 0 || strcmp(fe.name, "..") == 0) continue;
             char sub[FILER_MAX_PATH];
-            snprintf(sub, sizeof(sub), "%s\\%s", dir, fd.cFileName);
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) remove_tree(sub);
-            else {
-                SetFileAttributesA(sub, FILE_ATTRIBUTE_NORMAL);
-                DeleteFileA(sub);
-            }
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+            path_join(sub, sizeof(sub), dir, fe.name);
+            if (fe.attr & VZ_FA_DIR) remove_tree(sub);
+            else fs_unlink(sub);
+        }
+        fs_close(d);
     }
-    return RemoveDirectoryA(dir) ? 0 : -1;
+    return fs_rmdir(dir);
 }
 
 static int copy_tree(const char *src, const char *dst)
 {
-    if (!CreateDirectoryA(dst, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
-        return -1;
-    char pat[FILER_MAX_PATH];
-    snprintf(pat, sizeof(pat), "%s\\*", src);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pat, &fd);
+    unsigned a = fs_attr(dst);
+    if (a == VZ_FA_INVALID && fs_mkdir(dst) != 0) return -1;
+
+    FsDir *d = fs_open(src);
     int rc = 0;
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0)
-                continue;
-            char s[FILER_MAX_PATH], d[FILER_MAX_PATH];
-            snprintf(s, sizeof(s), "%s\\%s", src, fd.cFileName);
-            snprintf(d, sizeof(d), "%s\\%s", dst, fd.cFileName);
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                if (copy_tree(s, d) != 0) rc = -1;
-            } else if (!CopyFileA(s, d, FALSE)) {
+    if (d) {
+        FsEntry fe;
+        while (fs_next(d, &fe)) {
+            if (strcmp(fe.name, ".") == 0 || strcmp(fe.name, "..") == 0) continue;
+            char sp[FILER_MAX_PATH], dp[FILER_MAX_PATH];
+            path_join(sp, sizeof(sp), src, fe.name);
+            path_join(dp, sizeof(dp), dst, fe.name);
+            if (fe.attr & VZ_FA_DIR) {
+                if (copy_tree(sp, dp) != 0) rc = -1;
+            } else if (fs_copy(sp, dp) != 0) {
                 rc = -1;
             }
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+        }
+        fs_close(d);
     }
     return rc;
 }
@@ -494,34 +477,38 @@ static int for_each_target(FilerPane *p, FileOpFn fn, const char *arg, int *tota
 static int op_delete(const char *src, const char *arg)
 {
     (void)arg;
-    DWORD a = GetFileAttributesA(src);
-    if (a == INVALID_FILE_ATTRIBUTES) return -1;
-    if (a & FILE_ATTRIBUTE_DIRECTORY) return remove_tree(src);
-    SetFileAttributesA(src, FILE_ATTRIBUTE_NORMAL);
-    return DeleteFileA(src) ? 0 : -1;
+    unsigned a = fs_attr(src);
+    if (a == VZ_FA_INVALID) return -1;
+    if (a & VZ_FA_DIR) return remove_tree(src);
+    return fs_unlink(src);
+}
+
+/* The last path element of `src`, whichever separator was used. */
+static const char *path_base(const char *src)
+{
+    const char *base = src;
+    for (const char *q = src; *q; q++)
+        if (*q == '\\' || *q == '/') base = q + 1;
+    return base;
 }
 
 static int op_copy(const char *src, const char *dstdir)
 {
-    const char *base = strrchr(src, '\\');
-    base = base ? base + 1 : src;
     char dst[FILER_MAX_PATH];
-    path_join(dst, sizeof(dst), dstdir, base);
+    path_join(dst, sizeof(dst), dstdir, path_base(src));
 
-    DWORD a = GetFileAttributesA(src);
-    if (a == INVALID_FILE_ATTRIBUTES) return -1;
-    if (a & FILE_ATTRIBUTE_DIRECTORY) return copy_tree(src, dst);
-    return CopyFileA(src, dst, FALSE) ? 0 : -1;
+    unsigned a = fs_attr(src);
+    if (a == VZ_FA_INVALID) return -1;
+    if (a & VZ_FA_DIR) return copy_tree(src, dst);
+    return fs_copy(src, dst);
 }
 
 static int op_move(const char *src, const char *dstdir)
 {
-    const char *base = strrchr(src, '\\');
-    base = base ? base + 1 : src;
     char dst[FILER_MAX_PATH];
-    path_join(dst, sizeof(dst), dstdir, base);
-    if (MoveFileA(src, dst)) return 0;
-    /* Across volumes MoveFile fails; fall back to copy and delete. */
+    path_join(dst, sizeof(dst), dstdir, path_base(src));
+    if (fs_rename(src, dst) == 0) return 0;
+    /* Across volumes a rename fails; fall back to copy and delete. */
     if (op_copy(src, dstdir) == 0) return op_delete(src, NULL);
     return -1;
 }
@@ -534,30 +521,20 @@ static void refresh_all(void)
     if (g_filer.dual) pane_read(&g_filer.pane[1]);
 }
 
+/* VZ's Drive menu. On Windows these are the drive letters; on a POSIX
+ * system there are no drives, so the same menu offers the root, the
+ * home directory and the usual mount points. */
 static void cmd_drive(Editor *ed)
 {
-    char labels[26][8];
+    FsVolume vols[26];
     const char *items[26];
-    char letters[26];
-    int n = 0;
-    DWORD mask = GetLogicalDrives();
-    for (int i = 0; i < 26 && n < 26; i++) {
-        if (!(mask & (1u << i))) continue;
-        char root[8];
-        snprintf(root, sizeof(root), "%c:\\", 'A' + i);
-        UINT t = GetDriveTypeA(root);
-        /* VZ marks removable, fixed and virtual drives differently. */
-        const char *fmt = (t == DRIVE_REMOVABLE || t == DRIVE_CDROM) ? "= %c ="
-                        : (t == DRIVE_FIXED) ? "[ %c ]" : "( %c )";
-        snprintf(labels[n], sizeof(labels[n]), fmt, 'A' + i);
-        items[n] = labels[n];
-        letters[n] = (char)('A' + i);
-        n++;
-    }
-    if (n == 0) return;
+    int n = fs_volumes(vols, 26);
+    if (n <= 0) { editor_set_status(ed, "No volumes to list"); return; }
+    for (int i = 0; i < n; i++) items[i] = vols[i].label;
+
     int sel = prompt_menu("Drive", items, n);
     if (sel < 0) return;
-    snprintf(active_pane()->path, FILER_MAX_PATH, "%c:\\", letters[sel]);
+    snprintf(active_pane()->path, FILER_MAX_PATH, "%s", vols[sel].path);
     pane_read(active_pane());
     editor_set_status(ed, "");
 }
@@ -605,15 +582,15 @@ static void cmd_path(Editor *ed)
     if (strchr(in, '*') || strchr(in, '?') ||
         (in[0] == '.' && !strchr(in, '\\') && !strchr(in, '/'))) {
         if (in[0] == '.' && !strchr(in, '*')) {
-            char tmp[FILER_MAX_MASK];
-            snprintf(tmp, sizeof(tmp), "*%s", in);
-            snprintf(p->mask, sizeof(p->mask), "%s", tmp);
+            snprintf(p->mask, sizeof(p->mask), "*%.*s",
+                     (int)sizeof(p->mask) - 2, in);
         } else {
-            snprintf(p->mask, sizeof(p->mask), "%s", in);
+            snprintf(p->mask, sizeof(p->mask), "%.*s",
+                     (int)sizeof(p->mask) - 1, in);
         }
     } else {
-        DWORD a = GetFileAttributesA(in);
-        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) {
+        unsigned a = fs_attr(in);
+        if (a != VZ_FA_INVALID && (a & VZ_FA_DIR)) {
             snprintf(p->path, sizeof(p->path), "%s", in);
         } else {
             editor_set_status(ed, "No such directory: %s", in);
@@ -665,7 +642,7 @@ static void cmd_compare(Editor *ed)
         if (e->is_dir) continue;
         FileEntry *other = NULL;
         for (size_t k = 0; k < dst->count; k++) {
-            if (!dst->files[k].is_dir && _stricmp(dst->files[k].name, e->name) == 0) {
+            if (!dst->files[k].is_dir && vz_stricmp(dst->files[k].name, e->name) == 0) {
                 other = &dst->files[k];
                 break;
             }
@@ -734,7 +711,7 @@ static void cmd_file_menu(Editor *ed)
         char from[FILER_MAX_PATH], to[FILER_MAX_PATH];
         path_join(from, sizeof(from), p->path, p->files[p->cursor].name);
         path_join(to, sizeof(to), p->path, name);
-        editor_set_status(ed, MoveFileA(from, to) ? "Renamed" : "Rename failed");
+        editor_set_status(ed, fs_rename(from, to) == 0 ? "Renamed" : "Rename failed");
         pane_read(p);
         break;
     }
@@ -742,16 +719,16 @@ static void cmd_file_menu(Editor *ed)
         if (p->cursor >= p->count) return;
         char full[FILER_MAX_PATH];
         path_join(full, sizeof(full), p->path, p->files[p->cursor].name);
-        DWORD a = GetFileAttributesA(full);
-        if (a == INVALID_FILE_ATTRIBUTES) return;
+        unsigned a = fs_attr(full);
+        if (a == VZ_FA_INVALID) return;
         static const char *const at[] = {
             "Read only", "Hidden", "System", "Archive", "OK"
         };
         for (;;) {
             char labels[5][32];
             const char *items2[5];
-            DWORD bits[4] = { FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_HIDDEN,
-                              FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_ARCHIVE };
+            unsigned bits[4] = { VZ_FA_READONLY, VZ_FA_HIDDEN,
+                                 VZ_FA_SYSTEM, VZ_FA_ARCHIVE };
             for (int i = 0; i < 4; i++) {
                 snprintf(labels[i], sizeof(labels[i]), "%c %s",
                          (a & bits[i]) ? '*' : ' ', at[i]);
@@ -763,7 +740,7 @@ static void cmd_file_menu(Editor *ed)
             if (s2 == 4) break;
             a ^= bits[s2];
         }
-        SetFileAttributesA(full, a ? a : FILE_ATTRIBUTE_NORMAL);
+        fs_set_attr(full, a);
         pane_read(p);
         editor_set_status(ed, "Attributes changed");
         break;
@@ -774,10 +751,10 @@ static void cmd_file_menu(Editor *ed)
             return;
         char full[FILER_MAX_PATH];
         path_join(full, sizeof(full), p->path, name);
-        CreateDirectoryA(full, NULL);
+        fs_mkdir(full);
         pane_read(p);
         for (size_t i = 0; i < p->count; i++)
-            if (_stricmp(p->files[i].name, name) == 0) { p->cursor = i; break; }
+            if (vz_stricmp(p->files[i].name, name) == 0) { p->cursor = i; break; }
         editor_set_status(ed, "Directory: %s", name);
         break;
     }
@@ -786,14 +763,12 @@ static void cmd_file_menu(Editor *ed)
         if (!prompt_line("New file: ", name, sizeof(name), NULL) || !name[0]) return;
         char full[FILER_MAX_PATH];
         path_join(full, sizeof(full), p->path, name);
-        if (GetFileAttributesA(full) == INVALID_FILE_ATTRIBUTES) {
-            HANDLE h = CreateFileA(full, GENERIC_WRITE, 0, NULL, CREATE_NEW,
-                                   FILE_ATTRIBUTE_NORMAL, NULL);
-            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        if (fs_attr(full) == VZ_FA_INVALID) {
+            fs_create_empty(full);
         }
         pane_read(p);
         for (size_t i = 0; i < p->count; i++)
-            if (_stricmp(p->files[i].name, name) == 0) { p->cursor = i; break; }
+            if (vz_stricmp(p->files[i].name, name) == 0) { p->cursor = i; break; }
         editor_set_status(ed, "File: %s", name);
         break;
     }
@@ -878,8 +853,8 @@ static int open_selection(Editor *ed, FilerPane *p)
     int opened = 0;
     for (int i = 0; i < g_pool_count; i++) {
         const char *path = filer_pool_get(i, 1, NULL);
-        DWORD a = GetFileAttributesA(path);
-        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        unsigned a = fs_attr(path);
+        if (a != VZ_FA_INVALID && (a & VZ_FA_DIR)) continue;
 
         /* Same path as the Open window, so a file another editor has
          * open is caught here too. */
@@ -896,15 +871,15 @@ static void filer_init_once(const char *start)
     if (!g_filer.inited) {
         for (int i = 0; i < 2; i++) {
             snprintf(g_filer.pane[i].mask, FILER_MAX_MASK, "*.*");
-            GetCurrentDirectoryA(FILER_MAX_PATH, g_filer.pane[i].path);
+            fs_getcwd(g_filer.pane[i].path, FILER_MAX_PATH);
         }
-        GetCurrentDirectoryA(FILER_MAX_PATH, g_filer.retdir);
+        fs_getcwd(g_filer.retdir, FILER_MAX_PATH);
         g_filer.sort = FSORT_NAME;
         g_filer.inited = 1;
     }
     if (start && *start) {
-        DWORD a = GetFileAttributesA(start);
-        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY))
+        unsigned a = fs_attr(start);
+        if (a != VZ_FA_INVALID && (a & VZ_FA_DIR))
             snprintf(active_pane()->path, FILER_MAX_PATH, "%s", start);
     }
 }
@@ -923,35 +898,36 @@ int filer_run(Editor *ed, const char *start_path)
         filer_draw(ed);
 
         KeyInput k;
-        if (!input_next_key(&k)) continue;
+        /* Input ended: leave the filer rather than spinning. */
+        if (!input_next_key(&k)) break;
         FilerPane *p = active_pane();
 
         /* --- movement and selection --- */
-        if (k.vk == VK_ESCAPE) break;
+        if (k.vk == VZK_ESCAPE) break;
 
-        if (k.vk == VK_UP) {
+        if (k.vk == VZK_UP) {
             if (k.shift && p->cursor < p->count) {
                 if (p->cursor > 0) p->cursor--;
                 if (p->cursor < p->count) p->files[p->cursor].selected ^= 1;
             } else if (p->cursor > 0) p->cursor--;
             continue;
         }
-        if (k.vk == VK_DOWN) {
+        if (k.vk == VZK_DOWN) {
             if (k.shift && p->cursor < p->count) {
                 p->files[p->cursor].selected ^= 1;
                 if (p->cursor + 1 < p->count) p->cursor++;
             } else if (p->cursor + 1 < p->count) p->cursor++;
             continue;
         }
-        if (k.vk == VK_LEFT || k.vk == VK_RIGHT) {
+        if (k.vk == VZK_LEFT || k.vk == VZK_RIGHT) {
             if (g_filer.dual) g_filer.active ^= 1;
             continue;
         }
-        if (k.vk == VK_TAB) {
+        if (k.vk == VZK_TAB) {
             if (g_filer.dual) g_filer.active ^= 1;
             continue;
         }
-        if (k.vk == VK_PRIOR) {
+        if (k.vk == VZK_PRIOR) {
             int rows = 10;
             int cols2, rows2;
             screen_get_size(&cols2, &rows2);
@@ -960,7 +936,7 @@ int filer_run(Editor *ed, const char *start_path)
             p->cursor = ((size_t)rows >= p->cursor) ? 0 : p->cursor - (size_t)rows;
             continue;
         }
-        if (k.vk == VK_NEXT) {
+        if (k.vk == VZK_NEXT) {
             int cols2, rows2;
             screen_get_size(&cols2, &rows2);
             int rows = rows2 - 4;
@@ -969,14 +945,14 @@ int filer_run(Editor *ed, const char *start_path)
             if (p->cursor >= p->count) p->cursor = p->count ? p->count - 1 : 0;
             continue;
         }
-        if (k.vk == VK_HOME) { p->cursor = 0; continue; }
-        if (k.vk == VK_END)  { p->cursor = p->count ? p->count - 1 : 0; continue; }
-        if (k.vk == VK_INSERT) {
+        if (k.vk == VZK_HOME) { p->cursor = 0; continue; }
+        if (k.vk == VZK_END)  { p->cursor = p->count ? p->count - 1 : 0; continue; }
+        if (k.vk == VZK_INSERT) {
             for (size_t i = 0; i < p->count; i++)
                 if (!p->files[i].is_dir) p->files[i].selected ^= 1;
             continue;
         }
-        if (k.vk == VK_DELETE) {
+        if (k.vk == VZK_DELETE) {
             for (size_t i = 0; i < p->count; i++) p->files[i].selected = 0;
             continue;
         }
@@ -987,7 +963,7 @@ int filer_run(Editor *ed, const char *start_path)
             }
             continue;
         }
-        if (k.vk == VK_BACK) {
+        if (k.vk == VZK_BACK) {
             if (path_up(p->path)) pane_read(p);
             continue;
         }
@@ -1002,7 +978,7 @@ int filer_run(Editor *ed, const char *start_path)
             continue;
         }
 
-        if (k.vk == VK_RETURN) {
+        if (k.vk == VZK_RETURN) {
             if (p->cursor < p->count && p->files[p->cursor].is_dir &&
                 pane_selected_count(p) == 0) {
                 FileEntry *e = &p->files[p->cursor];
@@ -1052,12 +1028,12 @@ int filer_run(Editor *ed, const char *start_path)
             /* TrCD: make the displayed directory current, toggling back
              * on a second press. */
             char cur[FILER_MAX_PATH];
-            GetCurrentDirectoryA(sizeof(cur), cur);
-            if (_stricmp(cur, p->path) == 0) {
-                SetCurrentDirectoryA(g_filer.retdir);
+            fs_getcwd(cur, sizeof(cur));
+            if (vz_stricmp(cur, p->path) == 0) {
+                fs_chdir(g_filer.retdir);
             } else {
                 snprintf(g_filer.retdir, sizeof(g_filer.retdir), "%s", cur);
-                SetCurrentDirectoryA(p->path);
+                fs_chdir(p->path);
             }
             editor_set_status(ed, "Current directory changed");
             break;
@@ -1065,8 +1041,8 @@ int filer_run(Editor *ed, const char *start_path)
         case 'R': {
             /* RetCD: go to the current directory and back. */
             char cur[FILER_MAX_PATH];
-            GetCurrentDirectoryA(sizeof(cur), cur);
-            if (_stricmp(cur, p->path) == 0) {
+            fs_getcwd(cur, sizeof(cur));
+            if (vz_stricmp(cur, p->path) == 0) {
                 snprintf(p->path, FILER_MAX_PATH, "%s", g_filer.retdir);
             } else {
                 snprintf(g_filer.retdir, sizeof(g_filer.retdir), "%s", p->path);
@@ -1082,7 +1058,7 @@ int filer_run(Editor *ed, const char *start_path)
             if (prompt_line("Make directory: ", name, sizeof(name), NULL) && name[0]) {
                 char full[FILER_MAX_PATH];
                 path_join(full, sizeof(full), p->path, name);
-                CreateDirectoryA(full, NULL);
+                fs_mkdir(full);
                 pane_read(p);
             }
             break;
@@ -1092,14 +1068,12 @@ int filer_run(Editor *ed, const char *start_path)
             if (prompt_line("New file: ", name, sizeof(name), NULL) && name[0]) {
                 char full[FILER_MAX_PATH];
                 path_join(full, sizeof(full), p->path, name);
-                if (GetFileAttributesA(full) == INVALID_FILE_ATTRIBUTES) {
-                    HANDLE h = CreateFileA(full, GENERIC_WRITE, 0, NULL, CREATE_NEW,
-                                           FILE_ATTRIBUTE_NORMAL, NULL);
-                    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+                if (fs_attr(full) == VZ_FA_INVALID) {
+                    fs_create_empty(full);
                 }
                 pane_read(p);
                 for (size_t i = 0; i < p->count; i++)
-                    if (_stricmp(p->files[i].name, name) == 0) { p->cursor = i; break; }
+                    if (vz_stricmp(p->files[i].name, name) == 0) { p->cursor = i; break; }
             }
             break;
         }
@@ -1112,12 +1086,13 @@ int filer_run(Editor *ed, const char *start_path)
             break;
         default:
             if (c >= '0' && c <= '9') {
-                /* A digit switches drive directly, as VZ's Drive menu does. */
+                /* A digit jumps straight to the n-th volume, as VZ's
+                 * Drive menu does with the drive letters. */
+                FsVolume vols[26];
+                int nv = fs_volumes(vols, 26);
                 int idx = c - '0';
-                char root[8];
-                snprintf(root, sizeof(root), "%c:\\", 'A' + idx);
-                if (GetDriveTypeA(root) > DRIVE_NO_ROOT_DIR) {
-                    snprintf(p->path, FILER_MAX_PATH, "%s", root);
+                if (idx < nv) {
+                    snprintf(p->path, FILER_MAX_PATH, "%s", vols[idx].path);
                     pane_read(p);
                 }
             }

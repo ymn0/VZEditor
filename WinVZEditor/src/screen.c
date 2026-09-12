@@ -1,30 +1,34 @@
 /*
- * screen.c - Win32 console rendering.
+ * screen.c - the cell grid and everything drawn on it.
  *
  * The screen is modelled as a grid of cells, each holding the codepoint
  * that starts there (or CELL_CONT for the second half of a full-width
  * character) plus an attribute. Output goes out as runs of equal
- * attribute via WriteConsoleW, and a shadow copy of the previous frame
- * means only rows that actually changed are redrawn.
+ * attribute, and a shadow copy of the previous frame means only rows
+ * that actually changed are redrawn.
  *
- * Tracking cells rather than UTF-16 units is what keeps Japanese text
- * aligned: the console advances two columns for a full-width character,
- * so the renderer must reserve the second column rather than emit a
- * padding space after it.
+ * Tracking cells rather than encoded units is what keeps Japanese text
+ * aligned: the terminal advances two columns for a full-width
+ * character, so the renderer must reserve the second column rather than
+ * emit a padding space after it.
+ *
+ * All of this is portable; putting a run of text on the terminal and
+ * moving the cursor are the platform's job (platform.h, term_*).
  */
 #include "screen.h"
+#include "platform.h"
 
-#include <windows.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 
 #define CELL_CONT (-1)   /* trailing half of a full-width character */
 
-static HANDLE g_hOut;
-static WORD g_attr_normal = FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
-static WORD g_attr_reverse;
-static WORD g_attr_dim;
+/* Attribute ids from platform.h, kept in these names so the drawing
+ * code below reads as it did. */
+static const int g_attr_normal = VZ_ATTR_NORMAL;
+static const int g_attr_reverse = VZ_ATTR_REVERSE;
+static const int g_attr_dim = VZ_ATTR_DIM;
 
 #define CELL_MARKS 2     /* combining marks / selectors carried per cell */
 
@@ -34,37 +38,19 @@ static WORD g_attr_dim;
  * terminal composes them onto the base. */
 static int *g_cp, *g_shadow_cp;
 static int *g_mk, *g_shadow_mk;
-static WORD *g_at, *g_shadow_at;
+static int *g_at, *g_shadow_at;
 static int g_cols, g_rows, g_alloc;
 static int g_shadow_valid;
 
-static WORD reverse_of(WORD a)
-{
-    return (WORD)(((a & 0x0F) << 4) | ((a & 0xF0) >> 4));
-}
-
 void screen_init(void)
 {
-    g_hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-    SetConsoleOutputCP(CP_UTF8);
-
-    CONSOLE_SCREEN_BUFFER_INFO info;
-    if (GetConsoleScreenBufferInfo(g_hOut, &info)) g_attr_normal = info.wAttributes;
-    g_attr_reverse = reverse_of(g_attr_normal);
-    g_attr_dim = (WORD)((g_attr_normal & 0xF0) | FOREGROUND_INTENSITY);
-
-    CONSOLE_CURSOR_INFO ci;
-    if (GetConsoleCursorInfo(g_hOut, &ci)) {
-        ci.bVisible = TRUE;
-        if (ci.dwSize == 0) ci.dwSize = 20;
-        SetConsoleCursorInfo(g_hOut, &ci);
-    }
+    term_init();
     g_shadow_valid = 0;
 }
 
 void screen_shutdown(void)
 {
-    SetConsoleTextAttribute(g_hOut, g_attr_normal);
+    term_shutdown();
     free(g_cp); free(g_at); free(g_shadow_cp); free(g_shadow_at);
     free(g_mk); free(g_shadow_mk);
     g_cp = g_shadow_cp = g_mk = g_shadow_mk = NULL;
@@ -81,16 +67,7 @@ void screen_invalidate(void)
 
 void screen_get_size(int *cols, int *rows)
 {
-    CONSOLE_SCREEN_BUFFER_INFO info;
-    if (GetConsoleScreenBufferInfo(g_hOut, &info)) {
-        *cols = info.srWindow.Right - info.srWindow.Left + 1;
-        *rows = info.srWindow.Bottom - info.srWindow.Top + 1;
-        if (*cols < 8) *cols = 8;
-        if (*rows < 4) *rows = 4;
-    } else {
-        *cols = 80;
-        *rows = 25;
-    }
+    term_get_size(cols, rows);
 }
 
 /* ---------------- grid helpers ---------------- */
@@ -102,9 +79,9 @@ static int grid_prepare(void)
     int need = cols * rows;
     if (need > g_alloc) {
         int *ncp = (int *)realloc(g_cp, (size_t)need * sizeof(int));
-        WORD *nat = (WORD *)realloc(g_at, (size_t)need * sizeof(WORD));
+        int *nat = (int *)realloc(g_at, (size_t)need * sizeof(int));
         int *scp = (int *)realloc(g_shadow_cp, (size_t)need * sizeof(int));
-        WORD *sat = (WORD *)realloc(g_shadow_at, (size_t)need * sizeof(WORD));
+        int *sat = (int *)realloc(g_shadow_at, (size_t)need * sizeof(int));
         int *nmk = (int *)realloc(g_mk, (size_t)need * CELL_MARKS * sizeof(int));
         int *smk = (int *)realloc(g_shadow_mk,
                                   (size_t)need * CELL_MARKS * sizeof(int));
@@ -122,7 +99,7 @@ static int grid_prepare(void)
     return 1;
 }
 
-static void put_cell(int x, int y, int cp, WORD attr)
+static void put_cell(int x, int y, int cp, int attr)
 {
     if (x < 0 || y < 0 || x >= g_cols || y >= g_rows) return;
     int i = y * g_cols + x;
@@ -144,7 +121,7 @@ static void put_mark(int x, int y, int cp)
 
 /* Writes UTF-8 text into the grid, clipped to `width` cells. Returns the
  * number of cells consumed. */
-static int put_utf8(int x, int y, const char *s, size_t len, int width, WORD attr)
+static int put_utf8(int x, int y, const char *s, size_t len, int width, int attr)
 {
     int used = 0;
     size_t pos = 0;
@@ -170,7 +147,7 @@ static int put_utf8(int x, int y, const char *s, size_t len, int width, WORD att
     return used;
 }
 
-static void fill_row(int x, int y, int width, int cp, WORD attr)
+static void fill_row(int x, int y, int width, int cp, int attr)
 {
     for (int i = 0; i < width; i++) put_cell(x + i, y, cp, attr);
 }
@@ -193,68 +170,52 @@ static FrameChars frame_chars(void)
     return f;
 }
 
-static int cp_to_utf16(int cp, WCHAR out[2])
-{
-    if (cp < 0x10000) { out[0] = (WCHAR)cp; return 1; }
-    cp -= 0x10000;
-    out[0] = (WCHAR)(0xD800 + (cp >> 10));
-    out[1] = (WCHAR)(0xDC00 + (cp & 0x3FF));
-    return 2;
-}
-
-/* Pushes the grid to the console, one changed row at a time. */
+/* Pushes the grid to the terminal, one changed row at a time. Each run
+ * of equal attribute is composed into UTF-8 here, so the backend only
+ * has to put a string on a row. */
 static void grid_flush(void)
 {
-    WCHAR *buf = (WCHAR *)malloc((size_t)(g_cols * 2 * (CELL_MARKS + 1) + 2) *
-                                 sizeof(WCHAR));
+    /* Worst case per cell: a 4-byte base plus CELL_MARKS 4-byte marks. */
+    size_t cap = (size_t)g_cols * 4 * (CELL_MARKS + 1) + 8;
+    char *buf = (char *)malloc(cap);
     if (!buf) return;
 
     for (int y = 0; y < g_rows; y++) {
         const int *cp = &g_cp[y * g_cols];
-        const WORD *at = &g_at[y * g_cols];
+        const int *at = &g_at[y * g_cols];
         const int *mk = &g_mk[y * g_cols * CELL_MARKS];
         if (g_shadow_valid) {
             const int *scp = &g_shadow_cp[y * g_cols];
-            const WORD *sat = &g_shadow_at[y * g_cols];
+            const int *sat = &g_shadow_at[y * g_cols];
             const int *smk = &g_shadow_mk[y * g_cols * CELL_MARKS];
             if (memcmp(cp, scp, (size_t)g_cols * sizeof(int)) == 0 &&
-                memcmp(at, sat, (size_t)g_cols * sizeof(WORD)) == 0 &&
+                memcmp(at, sat, (size_t)g_cols * sizeof(int)) == 0 &&
                 memcmp(mk, smk, (size_t)g_cols * CELL_MARKS * sizeof(int)) == 0)
                 continue;
         }
 
         int x = 0;
         while (x < g_cols) {
-            WORD attr = at[x];
+            int attr = at[x];
             int start = x;
             size_t n = 0;
             while (x < g_cols && at[x] == attr) {
                 if (cp[x] != CELL_CONT) {
-                    WCHAR enc[2];
-                    int en = cp_to_utf16(cp[x], enc);
-                    buf[n++] = enc[0];
-                    if (en == 2) buf[n++] = enc[1];
+                    n += (size_t)utf8_encode(cp[x], buf + n);
                     for (int k = 0; k < CELL_MARKS; k++) {
                         int m = mk[x * CELL_MARKS + k];
                         if (!m) break;
-                        en = cp_to_utf16(m, enc);
-                        buf[n++] = enc[0];
-                        if (en == 2) buf[n++] = enc[1];
+                        n += (size_t)utf8_encode(m, buf + n);
                     }
                 }
                 x++;
             }
-            COORD pos = { (SHORT)start, (SHORT)y };
-            SetConsoleCursorPosition(g_hOut, pos);
-            SetConsoleTextAttribute(g_hOut, attr);
-            DWORD written;
-            if (n) WriteConsoleW(g_hOut, buf, (DWORD)n, &written, NULL);
+            if (n) term_draw_run(start, y, attr, buf, n);
         }
     }
 
-    SetConsoleTextAttribute(g_hOut, g_attr_normal);
     memcpy(g_shadow_cp, g_cp, (size_t)(g_cols * g_rows) * sizeof(int));
-    memcpy(g_shadow_at, g_at, (size_t)(g_cols * g_rows) * sizeof(WORD));
+    memcpy(g_shadow_at, g_at, (size_t)(g_cols * g_rows) * sizeof(int));
     memcpy(g_shadow_mk, g_mk,
            (size_t)(g_cols * g_rows) * CELL_MARKS * sizeof(int));
     g_shadow_valid = 1;
@@ -303,7 +264,7 @@ static void render_pane(Editor *ed, TextBuffer *t, int x, int y, int w, int h,
         while (cell < w) {
             if (pos >= l->len) {
                 /* Blank padding, still highlighted for a line block. */
-                WORD a = in_block(t, li, col, pos) && ed->split == SPLIT_NONE
+                int a = in_block(t, li, col, pos) && ed->split == SPLIT_NONE
                          ? g_attr_reverse : g_attr_normal;
                 /* Only line blocks extend past the text. */
                 size_t bl0, bl1, bc0, bc1;
@@ -333,7 +294,7 @@ static void render_pane(Editor *ed, TextBuffer *t, int x, int y, int w, int h,
                 pos = next;
                 continue;
             }
-            WORD a = in_block(t, li, col, pos) ? g_attr_reverse : g_attr_normal;
+            int a = in_block(t, li, col, pos) ? g_attr_reverse : g_attr_normal;
 
             if (col < t->left_col) {
                 /* Straddles the left edge: show the visible remainder as
@@ -471,8 +432,8 @@ void screen_render(Editor *ed)
     if (cur_y < 0) cur_y = 0;
     if (cur_x >= g_cols) cur_x = g_cols - 1;
     if (cur_y >= text_rows) cur_y = text_rows - 1;
-    COORD cpos = { (SHORT)cur_x, (SHORT)cur_y };
-    SetConsoleCursorPosition(g_hOut, cpos);
+    term_set_cursor(cur_x, cur_y);
+    term_flush();
 }
 
 /* ---------------- prompt & menu ---------------- */
@@ -483,7 +444,7 @@ void screen_prompt(const char *prompt, const char *buf, size_t cursor_byte)
     /* Keep the text behind the prompt on screen by reusing the shadow. */
     if (g_shadow_valid) {
         memcpy(g_cp, g_shadow_cp, (size_t)(g_cols * g_rows) * sizeof(int));
-        memcpy(g_at, g_shadow_at, (size_t)(g_cols * g_rows) * sizeof(WORD));
+        memcpy(g_at, g_shadow_at, (size_t)(g_cols * g_rows) * sizeof(int));
         memcpy(g_mk, g_shadow_mk,
                (size_t)(g_cols * g_rows) * CELL_MARKS * sizeof(int));
     }
@@ -507,8 +468,8 @@ void screen_prompt(const char *prompt, const char *buf, size_t cursor_byte)
         pos += (size_t)n;
     }
     if (cx >= g_cols) cx = g_cols - 1;
-    COORD cpos = { (SHORT)cx, (SHORT)y };
-    SetConsoleCursorPosition(g_hOut, cpos);
+    term_set_cursor(cx, y);
+    term_flush();
 }
 
 void screen_menu(const char *title, const char *const *items, int count, int sel)
@@ -516,7 +477,7 @@ void screen_menu(const char *title, const char *const *items, int count, int sel
     if (!grid_prepare()) return;
     if (g_shadow_valid) {
         memcpy(g_cp, g_shadow_cp, (size_t)(g_cols * g_rows) * sizeof(int));
-        memcpy(g_at, g_shadow_at, (size_t)(g_cols * g_rows) * sizeof(WORD));
+        memcpy(g_at, g_shadow_at, (size_t)(g_cols * g_rows) * sizeof(int));
         memcpy(g_mk, g_shadow_mk,
                (size_t)(g_cols * g_rows) * CELL_MARKS * sizeof(int));
     }
@@ -553,14 +514,14 @@ void screen_menu(const char *title, const char *const *items, int count, int sel
     put_utf8(x0 + 2, y0, title, strlen(title), inner - 2, g_attr_normal);
 
     for (int i = 0; i < count; i++) {
-        WORD a = (i == sel) ? g_attr_reverse : g_attr_normal;
+        int a = (i == sel) ? g_attr_reverse : g_attr_normal;
         fill_row(x0 + 1, y0 + 1 + i, inner, ' ', a);
         put_utf8(x0 + 2, y0 + 1 + i, items[i], strlen(items[i]), inner - 2, a);
     }
 
     grid_flush();
-    COORD cpos = { (SHORT)(x0 + 1), (SHORT)(y0 + 1 + sel) };
-    SetConsoleCursorPosition(g_hOut, cpos);
+    term_set_cursor(x0 + 1, y0 + 1 + sel);
+    term_flush();
 }
 
 /* ---------------- filer drawing ---------------- */
@@ -570,22 +531,19 @@ void screen_filer_begin(void)
     grid_prepare();
 }
 
-static WORD filer_attr(int style)
+static int filer_attr(int style)
 {
     switch (style) {
-    case 1: return g_attr_reverse;
-    case 2: return g_attr_reverse;
-    case 3: return g_attr_reverse;
-    case 4: return (WORD)((g_attr_normal & 0xF0) | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
-    case 5: return (WORD)((g_attr_normal & 0xF0) | FOREGROUND_BLUE | FOREGROUND_GREEN |
-                          FOREGROUND_INTENSITY);
-    default: return g_attr_normal;
+    case 1: case 2: case 3: return VZ_ATTR_REVERSE;
+    case 4: return VZ_ATTR_SELECTED;
+    case 5: return VZ_ATTR_DIRECTORY;
+    default: return VZ_ATTR_NORMAL;
     }
 }
 
 void screen_filer_text(int x, int y, int w, const char *utf8, int style)
 {
-    WORD a = filer_attr(style);
+    int a = filer_attr(style);
     fill_row(x, y, w, ' ', a);
     if (utf8 && *utf8) put_utf8(x, y, utf8, strlen(utf8), w, a);
 }
@@ -599,38 +557,19 @@ void screen_filer_end(void)
 {
     grid_flush();
     /* Park the cursor out of the way; the filer draws its own. */
-    COORD pos = { 0, (SHORT)(g_rows - 1) };
-    SetConsoleCursorPosition(g_hOut, pos);
+    term_set_cursor(0, g_rows - 1);
+    term_flush();
 }
 
 /* ---------------- suspend / resume ---------------- */
 
-static DWORD g_saved_in_mode;
-static int g_have_saved_mode;
-
 void screen_suspend(void)
 {
-    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
-    if (GetConsoleMode(hIn, &g_saved_in_mode)) g_have_saved_mode = 1;
-    SetConsoleMode(hIn, ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
-    SetConsoleTextAttribute(g_hOut, g_attr_normal);
-
-    COORD home = { 0, 0 };
-    DWORD n;
-    CONSOLE_SCREEN_BUFFER_INFO info;
-    if (GetConsoleScreenBufferInfo(g_hOut, &info)) {
-        DWORD cells = (DWORD)info.dwSize.X * (DWORD)info.dwSize.Y;
-        FillConsoleOutputCharacterW(g_hOut, L' ', cells, home, &n);
-        FillConsoleOutputAttribute(g_hOut, g_attr_normal, cells, home, &n);
-    }
-    SetConsoleCursorPosition(g_hOut, home);
+    term_suspend();
 }
 
 void screen_resume(void)
 {
-    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
-    if (g_have_saved_mode) SetConsoleMode(hIn, g_saved_in_mode);
-    else SetConsoleMode(hIn, ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS);
-    SetConsoleOutputCP(CP_UTF8);
+    term_resume();
     g_shadow_valid = 0; /* force a full repaint */
 }

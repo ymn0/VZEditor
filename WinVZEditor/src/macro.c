@@ -14,7 +14,6 @@
 #include "prompt.h"
 #include "screen.h"
 
-#include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -137,12 +136,12 @@ void macro_key_name(const KeyInput *k, char *out, size_t outsz)
     const char *base = NULL;
     char tmp[16];
     switch (k->vk) {
-    case VK_F1: base = "F1"; break;   case VK_F2: base = "F2"; break;
-    case VK_F3: base = "F3"; break;   case VK_F4: base = "F4"; break;
-    case VK_F5: base = "F5"; break;   case VK_F6: base = "F6"; break;
-    case VK_F7: base = "F7"; break;   case VK_F8: base = "F8"; break;
-    case VK_F9: base = "F9"; break;   case VK_F10: base = "F10"; break;
-    case VK_F11: base = "F11"; break; case VK_F12: base = "F12"; break;
+    case VZK_F1: base = "F1"; break;   case VZK_F2: base = "F2"; break;
+    case VZK_F3: base = "F3"; break;   case VZK_F4: base = "F4"; break;
+    case VZK_F5: base = "F5"; break;   case VZK_F6: base = "F6"; break;
+    case VZK_F7: base = "F7"; break;   case VZK_F8: base = "F8"; break;
+    case VZK_F9: base = "F9"; break;   case VZK_F10: base = "F10"; break;
+    case VZK_F11: base = "F11"; break; case VZK_F12: base = "F12"; break;
     default:
         if (k->ch > 0x20 && k->ch < 0x7F) {
             tmp[0] = (char)k->ch;

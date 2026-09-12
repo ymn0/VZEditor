@@ -11,23 +11,14 @@
 #include "editor.h"
 #include "encoding.h"
 #include "fileinfo.h"
+#include "platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <io.h>
-#include <sys/stat.h>
 
-/* Windows spells the POSIX names with an underscore. */
-#ifndef F_OK
-#define F_OK 0
-#endif
-#ifndef W_OK
-#define W_OK 2
-#endif
-
-static int file_exists(const char *path) { return _access(path, F_OK) == 0; }
-static int file_writable(const char *path) { return _access(path, W_OK) == 0; }
+#define file_exists   vz_file_exists
+#define file_writable vz_file_writable
 
 /* Renames an existing file to *.bak before it is overwritten, the way
  * VZ's backup option does. Failing to make the backup is not fatal, but

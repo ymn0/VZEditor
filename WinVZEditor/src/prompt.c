@@ -9,7 +9,6 @@
 #include "screen.h"
 #include "input.h"
 
-#include <windows.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -48,15 +47,16 @@ int prompt_line(const char *prompt, char *out, size_t outsz, PromptHistory *hist
         screen_prompt(prompt, out, cur);
 
         KeyInput k;
-        if (!input_next_key(&k)) continue;
+        /* Input ended: treat it as a cancel rather than spinning. */
+        if (!input_next_key(&k)) return 0;
 
-        if (k.vk == VK_RETURN) {
+        if (k.vk == VZK_RETURN) {
             if (hist) prompt_history_add(hist, out);
             return 1;
         }
-        if (k.vk == VK_ESCAPE) return 0;
+        if (k.vk == VZK_ESCAPE) return 0;
 
-        if (k.vk == VK_BACK) {
+        if (k.vk == VZK_BACK) {
             if (cur > 0) {
                 size_t p = utf8_prev(out, len, cur);
                 memmove(out + p, out + cur, len - cur + 1);
@@ -65,7 +65,7 @@ int prompt_line(const char *prompt, char *out, size_t outsz, PromptHistory *hist
             }
             continue;
         }
-        if (k.vk == VK_DELETE) {
+        if (k.vk == VZK_DELETE) {
             if (cur < len) {
                 size_t n = utf8_next(out, len, cur);
                 memmove(out + cur, out + n, len - n + 1);
@@ -73,14 +73,14 @@ int prompt_line(const char *prompt, char *out, size_t outsz, PromptHistory *hist
             }
             continue;
         }
-        if (k.vk == VK_LEFT)  { if (cur > 0) cur = utf8_prev(out, len, cur); continue; }
-        if (k.vk == VK_RIGHT) { if (cur < len) cur = utf8_next(out, len, cur); continue; }
-        if (k.vk == VK_HOME)  { cur = 0; continue; }
-        if (k.vk == VK_END)   { cur = len; continue; }
+        if (k.vk == VZK_LEFT)  { if (cur > 0) cur = utf8_prev(out, len, cur); continue; }
+        if (k.vk == VZK_RIGHT) { if (cur < len) cur = utf8_next(out, len, cur); continue; }
+        if (k.vk == VZK_HOME)  { cur = 0; continue; }
+        if (k.vk == VZK_END)   { cur = len; continue; }
 
-        if (k.vk == VK_UP || k.vk == VK_DOWN) {
+        if (k.vk == VZK_UP || k.vk == VZK_DOWN) {
             if (!hist || hist->count == 0) continue;
-            if (k.vk == VK_UP) {
+            if (k.vk == VZK_UP) {
                 if (hist_idx + 1 < hist->count) hist_idx++;
             } else {
                 if (hist_idx > 0) hist_idx--;
@@ -110,9 +110,9 @@ int prompt_confirm(const char *message)
     for (;;) {
         screen_prompt(message, "", 0);
         KeyInput k;
-        if (!input_next_key(&k)) continue;
-        if (k.vk == VK_ESCAPE) return -1;
-        if (k.ch == 'y' || k.ch == 'Y' || k.vk == VK_RETURN) return 1;
+        if (!input_next_key(&k)) return -1;
+        if (k.vk == VZK_ESCAPE) return -1;
+        if (k.ch == 'y' || k.ch == 'Y' || k.vk == VZK_RETURN) return 1;
         if (k.ch == 'n' || k.ch == 'N' || k.ch == ' ') return 0;
     }
 }
@@ -122,8 +122,8 @@ int prompt_key(const char *message)
     for (;;) {
         screen_prompt(message, "", 0);
         KeyInput k;
-        if (!input_next_key(&k)) continue;
-        if (k.vk == VK_ESCAPE) return -1;
+        if (!input_next_key(&k)) return -1;
+        if (k.vk == VZK_ESCAPE) return -1;
         if (k.ch != 0) return k.ch;
     }
 }
@@ -134,12 +134,12 @@ int prompt_menu(const char *title, const char *const *items, int count)
     for (;;) {
         screen_menu(title, items, count, sel);
         KeyInput k;
-        if (!input_next_key(&k)) continue;
+        if (!input_next_key(&k)) return -1;
 
-        if (k.vk == VK_ESCAPE) return -1;
-        if (k.vk == VK_RETURN) return sel;
-        if (k.vk == VK_UP)   { sel = (sel > 0) ? sel - 1 : count - 1; continue; }
-        if (k.vk == VK_DOWN) { sel = (sel + 1) % count; continue; }
+        if (k.vk == VZK_ESCAPE) return -1;
+        if (k.vk == VZK_RETURN) return sel;
+        if (k.vk == VZK_UP)   { sel = (sel > 0) ? sel - 1 : count - 1; continue; }
+        if (k.vk == VZK_DOWN) { sel = (sel + 1) % count; continue; }
 
         /* First letter selects, the way VZ's menus work. */
         if (k.ch > 0x20 && k.ch < 0x7F) {

@@ -12,8 +12,8 @@
 #include "command.h"
 #include "screen.h"
 #include "macro.h"
+#include "platform.h"
 
-#include <windows.h>
 #include <string.h>
 
 /* ---------------- injected input (macro playback) ---------------- */
@@ -52,7 +52,7 @@ void input_inject_text(const char *utf8, size_t len)
         KeyInput k;
         memset(&k, 0, sizeof(k));
         k.ch = cp;
-        k.vk = (cp == '\n') ? VK_RETURN : 0;
+        k.vk = (cp == '\n') ? VZK_RETURN : 0;
         input_inject_key(&k);
         i += (size_t)n;
     }
@@ -75,51 +75,13 @@ int input_next_key(KeyInput *out)
         return 1;
     }
 
-    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
     for (;;) {
-        INPUT_RECORD rec;
-        DWORD n;
-        if (!ReadConsoleInputW(hIn, &rec, 1, &n) || n == 0) return 0;
-        if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT) {
-            /* The console was resized: repaint at the new geometry and
-             * keep waiting for a key. */
-            screen_invalidate();
-            if (g_redraw) g_redraw();
-            continue;
-        }
-        if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) continue;
-
-        const KEY_EVENT_RECORD *k = &rec.Event.KeyEvent;
-        WORD vk = k->wVirtualKeyCode;
-        /* Modifier keys on their own are not input. */
-        if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU ||
-            vk == VK_CAPITAL || vk == VK_NUMLOCK || vk == VK_SCROLL)
-            continue;
-
-        DWORD cks = k->dwControlKeyState;
-        memset(out, 0, sizeof(*out));
-        out->vk = vk;
-        out->ctrl = (cks & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) ? 1 : 0;
-        out->shift = (cks & SHIFT_PRESSED) ? 1 : 0;
-        out->alt = (cks & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) ? 1 : 0;
-
-        WCHAR ch = k->uChar.UnicodeChar;
-        if (ch >= 0xD800 && ch <= 0xDBFF) {
-            /* Surrogate pair: pull the low half before reporting. */
-            INPUT_RECORD r2;
-            DWORD n2;
-            WCHAR lo = 0;
-            while (ReadConsoleInputW(hIn, &r2, 1, &n2) && n2) {
-                if (r2.EventType == KEY_EVENT && r2.Event.KeyEvent.bKeyDown) {
-                    lo = r2.Event.KeyEvent.uChar.UnicodeChar;
-                    break;
-                }
-            }
-            out->ch = 0x10000 + (((int)ch - 0xD800) << 10) + ((int)lo - 0xDC00);
-        } else {
-            out->ch = (int)ch;
-        }
-        return 1;
+        int r = term_read_key(out);
+        if (r == 1) return 1;
+        if (r == 0) return 0;
+        /* Resized: repaint at the new geometry and keep waiting. */
+        screen_invalidate();
+        if (g_redraw) g_redraw();
     }
 }
 
@@ -151,73 +113,73 @@ Command input_lookup_command(const KeyInput *k, int *arg_out)
     switch (k->vk) {
     /* Alt+Left/Right stand in for VZ's GRPH+←/→ (appendix: 画面の左端／
      * 右端), which no PC keyboard has. */
-    case VK_LEFT:
+    case VZK_LEFT:
         if (k->alt) { cmd = CMD_SCREEN_LEFT; arg = page_cols(); }
         else cmd = k->shift ? CMD_WORD_LEFT : (k->ctrl ? CMD_LINE_START : CMD_LEFT);
         break;
-    case VK_RIGHT:
+    case VZK_RIGHT:
         if (k->alt) { cmd = CMD_SCREEN_RIGHT; arg = page_cols(); }
         else cmd = k->shift ? CMD_WORD_RIGHT : (k->ctrl ? CMD_LINE_END : CMD_RIGHT);
         break;
-    case VK_UP:
+    case VZK_UP:
         if (k->ctrl) { cmd = CMD_SCREEN_TOP; }
         else if (k->shift) { cmd = CMD_ROLL_UP; arg = 1; }
         else cmd = CMD_UP;
         break;
-    case VK_DOWN:
+    case VZK_DOWN:
         if (k->ctrl) { cmd = CMD_SCREEN_BOTTOM; arg = page_rows(); }
         else if (k->shift) { cmd = CMD_ROLL_DOWN; arg = 1; }
         else cmd = CMD_DOWN;
         break;
-    case VK_HOME:
+    case VZK_HOME:
         cmd = k->ctrl ? CMD_FILE_TOP : CMD_LINE_START;
         break;
-    case VK_END:
+    case VZK_END:
         cmd = k->ctrl ? CMD_FILE_END : CMD_LINE_END;
         break;
-    case VK_PRIOR: /* PgUp */
+    case VZK_PRIOR: /* PgUp */
         if (k->ctrl) cmd = CMD_FILE_TOP;
         else if (k->shift) { cmd = CMD_ROLL_UP; arg = 1; }
         else { cmd = CMD_PAGE_UP; arg = page_rows(); }
         break;
-    case VK_NEXT: /* PgDn */
+    case VZK_NEXT: /* PgDn */
         if (k->ctrl) cmd = CMD_FILE_END;
         else if (k->shift) { cmd = CMD_ROLL_DOWN; arg = 1; }
         else { cmd = CMD_PAGE_DOWN; arg = page_rows(); }
         break;
-    case VK_INSERT:
+    case VZK_INSERT:
         cmd = k->shift ? CMD_PAGING_MODE : (k->ctrl ? CMD_UNDO_CHAR : CMD_INSERT_MODE);
         break;
-    case VK_DELETE:
+    case VZK_DELETE:
         if (k->ctrl) cmd = CMD_DEL_TO_LINE_END;
         else if (k->shift) cmd = CMD_DEL_WORD_RIGHT;
         else cmd = CMD_DELETE;
         break;
-    case VK_BACK:
+    case VZK_BACK:
         if (k->ctrl) cmd = CMD_DEL_TO_LINE_START;
         else if (k->shift) cmd = CMD_DEL_WORD_LEFT;
         else cmd = CMD_BACKSPACE;
         break;
-    case VK_RETURN:
+    case VZK_RETURN:
         cmd = k->shift ? CMD_INSERT_LINE : CMD_RETURN;
         break;
-    case VK_TAB:
+    case VZK_TAB:
         cmd = CMD_TAB;
         break;
 
     /* Function keys, per the appendix table. */
-    case VK_F1:  cmd = CMD_FILE_MENU; break;
-    case VK_F2:  cmd = CMD_WINDOW_SWITCH; break;
-    case VK_F3:  cmd = CMD_TEXT_SWITCH; break;
-    case VK_F4:  cmd = k->shift ? CMD_SPLIT_POS : CMD_SPLIT_MODE; break;
-    case VK_F5:  cmd = CMD_GRAB_WORD; break;
-    case VK_F6:  cmd = CMD_SEARCH_SET; break;
-    case VK_F7:  cmd = CMD_REPLACE; break;
-    case VK_F8:  cmd = k->shift ? CMD_COPY : CMD_CUT; break;
-    case VK_F9:  cmd = k->shift ? CMD_PASTE : CMD_UNCUT; break;
-    case VK_F10: cmd = CMD_BLOCK; break;
-    case VK_F11: cmd = CMD_PAGING_MODE; break;
-    case VK_F12: cmd = k->shift ? CMD_MACRO_EXEC : CMD_BLOCK; break;
+    case VZK_F1:  cmd = CMD_FILE_MENU; break;
+    case VZK_F2:  cmd = CMD_WINDOW_SWITCH; break;
+    case VZK_F3:  cmd = CMD_TEXT_SWITCH; break;
+    case VZK_F4:  cmd = k->shift ? CMD_SPLIT_POS : CMD_SPLIT_MODE; break;
+    case VZK_F5:  cmd = CMD_GRAB_WORD; break;
+    case VZK_F6:  cmd = CMD_SEARCH_SET; break;
+    case VZK_F7:  cmd = CMD_REPLACE; break;
+    case VZK_F8:  cmd = k->shift ? CMD_COPY : CMD_CUT; break;
+    case VZK_F9:  cmd = k->shift ? CMD_PASTE : CMD_UNCUT; break;
+    case VZK_F10: cmd = CMD_BLOCK; break;
+    case VZK_F11: cmd = CMD_PAGING_MODE; break;
+    case VZK_F12: cmd = k->shift ? CMD_MACRO_EXEC : CMD_BLOCK; break;
 
     default:
         break;
@@ -251,8 +213,8 @@ Command input_lookup_command(const KeyInput *k, int *arg_out)
     case 'X': cmd = CMD_DOWN; break;
     case 'Y': cmd = CMD_CUT; break;
     case 'Z': cmd = CMD_ROLL_DOWN; arg = 1; break;
-    case VK_OEM_4: cmd = CMD_REPEAT; break;       /* Ctrl+[ */
-    case VK_OEM_6: cmd = CMD_TRIM_TRAILING; break;/* Ctrl+] */
+    case VZK_OEM_4: cmd = CMD_REPEAT; break;       /* Ctrl+[ */
+    case VZK_OEM_6: cmd = CMD_TRIM_TRAILING; break;/* Ctrl+] */
     case '2':      cmd = CMD_PAGING_MODE; break;  /* Ctrl+@ on IBM layouts */
     default: break;
     }
@@ -324,7 +286,7 @@ static Command lookup_ctrl_k(const KeyInput *k, int *arg_out)
     }
     if (c >= '0' && c <= '4') { *arg_out = c - '0'; return CMD_MARK_SET; }
     /* Ctrl+K Ctrl+_ / Ctrl+K on the underscore key. */
-    if (k->vk == VK_OEM_MINUS) return CMD_MACRO_INSERT;
+    if (k->vk == VZK_OEM_MINUS) return CMD_MACRO_INSERT;
     return CMD_NONE;
 }
 
@@ -357,7 +319,7 @@ static Command lookup_esc(const KeyInput *k, int *arg_out)
     case ']': return CMD_TRIM_TRAILING;
     default: break;
     }
-    if (k->vk == VK_OEM_6) return CMD_TRIM_TRAILING;
+    if (k->vk == VZK_OEM_6) return CMD_TRIM_TRAILING;
     return CMD_NONE;
 }
 
@@ -378,7 +340,7 @@ static void two_stroke(Editor *ed, const char *hint,
 
     KeyInput k2;
     if (!input_next_key(&k2)) return;
-    if (k2.vk == VK_ESCAPE) { editor_set_status(ed, ""); return; }
+    if (k2.vk == VZK_ESCAPE) { editor_set_status(ed, ""); return; }
 
     int arg = 0;
     Command cmd = lookup(&k2, &arg);
@@ -389,16 +351,21 @@ static void two_stroke(Editor *ed, const char *hint,
 void input_process(Editor *ed)
 {
     KeyInput k;
-    if (!input_next_key(&k)) return;
+    if (!input_next_key(&k)) {
+        /* Input ended - the terminal went away, or stdin was not one.
+         * Without this the main loop would spin redrawing for ever. */
+        ed->quit = 1;
+        return;
+    }
 
     /* Ctrl+_ starts or cancels a keyboard-macro recording. */
-    if (k.ctrl && (k.vk == VK_OEM_MINUS || k.ch == 0x1F)) {
+    if (k.ctrl && (k.vk == VZK_OEM_MINUS || k.ch == 0x1F)) {
         macro_toggle_record(ed);
         return;
     }
 
     /* Prefixes. */
-    if (k.vk == VK_ESCAPE) {
+    if (k.vk == VZK_ESCAPE) {
         two_stroke(ed, "ESC- O)pen R)ead N)ew C)lose S)ave A)ppend Q)uit "
                        "E)xec P)ath D)up U)ndo I)nsert H)istory X)all @)macro",
                    lookup_esc);

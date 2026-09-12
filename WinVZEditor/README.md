@@ -1,6 +1,8 @@
 # WinVZEditor
 
-VZ Editor をモダンな Windows ネイティブ・コンソールアプリとして再実装したものです。`SRC/` 以下にあるオリジナルの 16bit x86 アセンブリ (MASM/TASM 向け, MS-DOS の実メモリモード専用) は、64bit 版 Windows では OS レベルで実行できません(NTVDM が存在しないため)。このディレクトリは、その資産をそのまま移植するのではなく、VZ Editor の操作体系にならって Win32 コンソール API の上に一から書き直したものです。
+VZ Editor をモダンなコンソールアプリとして再実装したものです。`SRC/` 以下にあるオリジナルの 16bit x86 アセンブリ (MASM/TASM 向け, MS-DOS の実メモリモード専用) は、64bit 版 Windows では OS レベルで実行できません(NTVDM が存在しないため)。このディレクトリは、その資産をそのまま移植するのではなく、VZ Editor の操作体系にならって一から書き直したものです。
+
+**Windows と Linux の両方で動きます。** 同じソースから、Windows では Win32 コンソール API を使う `vzwin.exe`、Linux では termios + ANSI エスケープを使う `vz` が生成されます。編集機能・キー割り当て・マクロ言語・ファイラーはすべて共通のコードで、OS に依存する部分だけが `src/platform/` 以下に分かれています(→「ソースの構成」)。
 
 キー割り当ては、マニュアル付録A「コマンド一覧」(`Manual/CHAP_A.md`) の表に沿っています。
 
@@ -261,6 +263,23 @@ Shift-JIS と EUC-JP はバイト範囲が重なるため判定が外れるこ�
 
 `ss`(サイレント)、`ux`(削除時のバッファ格納禁止)、`ht`(タブカラム数) は実際に動作します。
 
+## Windows と Linux で挙動が違うところ
+
+端末という土俵の制約からくる差で、隠さず挙げておきます。編集・検索・マクロ・ファイラーの機能そのものは同じです。
+
+| 項目 | Windows | Linux |
+|---|---|---|
+| `Ctrl+[` (直前のコマンド実行) | 使えます | **使えません**。端末では `Ctrl+[` は ESC そのもので、区別できません。`Ctrl+]`(不要な空白の削除) と `Ctrl+_`(マクロ記録) は使えます |
+| `Ctrl` / `Shift` + 矢印・ファンクションキー | コンソールが修飾キーを直接報告します | 端末が `CSI 1;5A` 形式で報告する場合のみ効きます。xterm・GNOME 端末・Windows Terminal・tmux は対応していますが、素の Linux コンソール (`/dev/tty1`) では一部が落ちます |
+| `Ctrl+M` / `Ctrl+I` / `Ctrl+H` | 独立したキーとして届きます | それぞれ Return / Tab / BackSpace と同じ符号です。VZ 自身がこの 3 つを同じ機能に割り当てているので、実用上の差はありません |
+| 文字コードの変換 | Windows のコードページ表 | iconv。変換できない文字を `?` にする点まで合わせてあります |
+| ファイル属性 (ファイラーの `A` コマンド) | R / H / S / A をそのまま設定できます | 読み取り専用のみパーミッションに対応します。隠しファイルは名前が `.` で始まるもの、アーカイブ属性は「ディレクトリでない」ものとして表示します |
+| ファイラーの Drive メニュー | ドライブレター (`[ C ]` など) | ドライブがないので、`~`(ホーム)・`/`・`/mnt`・`/media`・`/tmp` を並べます |
+| 履歴ファイル | `%APPDATA%\vzwin_history` | `$HOME/.vzwin_history` |
+| `ESC E` のシェル | `%COMSPEC%` (既定 `cmd.exe`) | `$SHELL` (既定 `/bin/sh`) |
+| ビープ (`&b`) | 長さを指定できます | 端末のベルは 1 種類だけなので、長さは無視します |
+| 画面 | コンソールの画面をそのまま使います | 代替スクリーンに切り替えるので、終了するとシェルのスクロールバックが元通りになります |
+
 ## 未対応のもの
 
 - **DEF ファイルによる完全なカスタマイズ** (マニュアル第7章) — キー定義、メニュー定義、オプション設定。マクロ定義の読み込みのみ対応しています
@@ -276,9 +295,45 @@ Shift-JIS と EUC-JP はバイト範囲が重なるため判定が外れるこ�
 - 全角/半角変換は ASCII ↔ 全角ラテン・数字・記号・空白のみで、半角カナは対象外です(濁点の合成が必要なため)
 - ファイラーの拡張子による自動実行、レスポンスファイル生成、LHA 連携 (対象の外部ツールが現存しないため)
 
+## ソースの構成
+
+共通のコードと、OS に依存するコードを分けてあります。**`src/` 直下はすべてプラットフォーム非依存**で、`windows.h` も `termios.h` も出てきません。
+
+```
+src/                     共通 (エディタ本体)
+  platform.h             OS に求めるものの一覧 (このファイルだけ読めば移植範囲が分かる)
+  vzkey.h                キーコード VZK_* と KeyInput
+  platform/
+    win32/               Windows 専用
+      term_win32.c       コンソール API での描画・キー入力
+      codepage_win32.c   Shift-JIS / EUC-JP / ISO-2022-JP の変換
+      fs_win32.c         ディレクトリ走査とファイル操作
+      sys_win32.c        アクセス権・スリープ・ビープ・シェル名
+    posix/               Linux / macOS など
+      term_posix.c       termios + ANSI エスケープでの描画・キー入力
+      codepage_posix.c   同上を iconv で
+      fs_posix.c         opendir / stat での同上
+      sys_posix.c        同上
+```
+
+`platform.h` が求めているのは 4 種類だけです。
+
+| 種別 | 内容 |
+|---|---|
+| `term_*` | 端末の大きさ、1 区間の描画、カーソル移動、キー読み取り、子プロセスへの明け渡し |
+| `plat_mb_*` | 日本語レガシー文字コードの変換 (UTF-8 / UTF-16 は共通コードで処理) |
+| `fs_*` | ディレクトリ走査、属性、ファイラーが行うファイル操作 |
+| `vz_*` | アクセス権の確認、スリープ、ビープ、シェル名 |
+
+**別のプラットフォームを足すには、この 4 ファイルを書くだけ**で、`src/` 直下には手を入れません。
+
+画面はセルの格子として共通コードが組み立て、属性が同じ区間ごとに `term_draw_run()` へ渡します。Windows 側はそれを UTF-16 にして `WriteConsoleW`、Linux 側は SGR を付けて UTF-8 のまま書き出します。差分描画・全角文字の 2 セル予約・結合文字の重ね描きは、どちらでも同じコードが行います。
+
 ## ビルド方法
 
-Windows 上で MSVC (Visual Studio の "Desktop development with C++") または MinGW-w64 があれば、CMake でビルドできます。
+### Windows
+
+MSVC (Visual Studio の "Desktop development with C++") または MinGW-w64 があれば、CMake でビルドできます。
 
 ```powershell
 cmake -S WinVZEditor -B WinVZEditor\build
@@ -291,16 +346,34 @@ cmake --build WinVZEditor\build --config Release
 
 ```powershell
 # MSVC
-cl /std:c11 /W4 /utf-8 src\*.c /Fe:vzwin.exe
+cl /std:c11 /W4 /utf-8 src\*.c src\platform\win32\*.c /Fe:vzwin.exe
 
 # MinGW-w64
-gcc -std=c11 -Wall -Wextra -O2 src\*.c -o vzwin.exe -mconsole
+gcc -std=c11 -Wall -Wextra -O2 src/*.c src/platform/win32/*.c -o vzwin.exe -mconsole
 ```
+
+### Linux
+
+C コンパイラと iconv (glibc に含まれます) だけで、追加のライブラリは要りません。
+
+```sh
+cmake -S WinVZEditor -B build
+cmake --build build
+```
+
+`build/vz` が生成されます。コンパイラを直接使う場合:
+
+```sh
+cc -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -Wall -Wextra -O2 -Isrc \
+   src/*.c src/platform/posix/*.c -o vz
+```
+
+CMake が `WIN32` かどうかで `src/platform/win32/` と `src/platform/posix/` を選び、実行ファイル名も `vzwin` / `vz` に切り替えます。
 
 ## 使い方
 
 ```
-vzwin.exe [-r] [-x] [-i] [-a] [+マクロファイル] [ファイル ...]
+vzwin.exe / vz  [-r] [-x] [-i] [-a] [+マクロファイル] [ファイル ...]
     -r   リードオンリで開く
     -x   検索文字列を正規表現として扱う
     -i   検索で大小文字を同一視する
@@ -314,10 +387,10 @@ vzwin.exe [-r] [-x] [-i] [-a] [+マクロファイル] [ファイル ...]
 
 ## テスト
 
-Win32 に依存しない中核部分 (テキストバッファ、UTF-8 処理、正規表現エンジン、矩形ブロック、置換、マクロの演算式評価器とコマンド表、確保失敗時の扱い、ファイルごとのタブ幅、更新検出・ロック・履歴) には自己検証テストがあり、Windows 以外でもそのままビルドして実行できます。
+端末に依存しない部分 (テキストバッファ、UTF-8 処理、正規表現エンジン、矩形ブロック、置換、マクロの演算式評価器とコマンド表、確保失敗時の扱い、ファイルごとのタブ幅、更新検出・ロック・履歴、文字コードの判定と変換) には自己検証テストがあり、Windows でも Linux でもそのままビルドして実行できます。
 
 ```sh
-cmake -S WinVZEditor -B build -DVZWIN_BUILD_TESTS=ON
+cmake -S WinVZEditor -B build -DVZ_BUILD_TESTS=ON
 cmake --build build
 cd build && ctest --output-on-failure
 ```
@@ -325,19 +398,25 @@ cd build && ctest --output-on-failure
 コンパイラを直接使う場合:
 
 ```sh
-cc -std=c11 -Wall -Wextra -Isrc tests/test_core.c tests/stubs.c \
+cc -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -Wall -Wextra -Isrc \
+   tests/test_core.c tests/stubs.c \
    src/editor.c src/regex.c src/strutil.c \
-   src/mexpr.c src/mvar.c src/mcmd.c src/minterp.c src/fileinfo.c -o test_core
+   src/mexpr.c src/mvar.c src/mcmd.c src/minterp.c src/fileinfo.c \
+   src/encoding.c src/platform/posix/codepage_posix.c \
+   src/platform/posix/fs_posix.c src/platform/posix/sys_posix.c -o test_core
 ./test_core
 ```
 
 このリポジトリでの開発時には、以下を確認しています。
 
-- `tests/test_core.c` の 271 個の検証が全て通ること (AddressSanitizer / UndefinedBehaviorSanitizer / LeakSanitizer を有効にしても同様)
+- `tests/test_core.c` の 297 個の検証が全て通ること (AddressSanitizer / UndefinedBehaviorSanitizer / LeakSanitizer を有効にしても同様)
 - `x86_64-w64-mingw32-gcc` と `i686-w64-mingw32-gcc` の両方で `-Wall -Wextra -Werror` を通り、有効な Windows PE 実行ファイル (PE32+ / PE32) が生成されること
-- CMake + MinGW ツールチェインでのビルドが通ること
+- Linux の gcc で `-Wall -Wextra -Werror` を通ること
+- CMake でのビルドが Windows 向け・Linux 向けの双方で通ること
 
-**実機の Windows コンソールでのキー入力・画面描画の動作確認は行えていません** (この開発環境に Windows がないため)。画面描画とキー入力の層は上記のテストの対象外です。
+**Linux 側は擬似端末 (pty) 上で実際に操作して確認しています。** ファイルの表示、カーソル移動、日本語の入力、ブロックの切り取り、保存とバックアップ、F1 のファイルメニュー、`ESC S` の保存プロンプト、`ESC H` の履歴、`Ctrl+K H` のタブ幅、`Ctrl+K E` の文字コード指定、`ESC F` のファイラー、Shift-JIS / EUC-JP ファイルのバイト単位での往復まで動作しています。
+
+**実機の Windows コンソールでのキー入力・画面描画の動作確認は行えていません** (この開発環境に Windows がないため)。Windows 側の `term_win32.c` は上記のテストの対象外です。
 
 ## 実装メモ
 
@@ -347,6 +426,7 @@ cc -std=c11 -Wall -Wextra -Isrc tests/test_core.c tests/stubs.c \
 | `src/regex.c` / `.h` | バックトラッキング正規表現エンジン。継続リストを持ち回ることで、量指定子が後続要素を知らずに再試行できる |
 | `src/encoding.c` / `.h` | 文字コードの自動判定と変換 (CP932 / EUC-JP / ISO-2022-JP / UTF-8 / UTF-16) |
 | `src/fileio.c` | ファイルの読み書き、バックアップ、追加出力、カーソル位置への挿入 |
+| `src/platform.h` | OS に求めるものの一覧。バックエンドは `src/platform/win32/` と `src/platform/posix/` |
 | `src/fileinfo.c` / `.h` | 外部更新の検出、ロックファイル、ファイル履歴 (Win32 非依存) |
 | `src/screen.c` / `.h` | コンソール描画。画面をセルの格子として持ち、属性が同じ区間ごとに `WriteConsoleW` で出力する。全角文字は2セルを占めるので、2セル目を予約して桁ずれを防いでいる。前フレームの影を持ち、変化した行だけ書き直す |
 | `src/input.c` / `.h` | キー入力とキー割り当て。マクロ再生用の注入キューを持ち、プロンプトもここから読む |

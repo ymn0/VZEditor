@@ -22,9 +22,9 @@
 
 typedef struct {
     char name[260];
-    unsigned long attr;
-    unsigned long long size;
-    unsigned long long mtime;   /* FILETIME as a 64-bit value */
+    unsigned attr;              /* VZ_FA_* from platform.h */
+    long long size;
+    long long mtime;            /* seconds since the Unix epoch */
     int is_dir;
     int selected;
 } FileEntry;
@@ -35,7 +35,6 @@ typedef struct {
     FileEntry *files;
     size_t count, cap;
     size_t cursor, top;
-    unsigned long long free_bytes;
 } FilerPane;
 
 /* Sort options, matching VZ's FS option (Manual 5.2). */

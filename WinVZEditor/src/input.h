@@ -11,14 +11,7 @@
 
 #include <stddef.h>
 #include "editor.h"
-
-typedef struct {
-    int vk;     /* Win32 virtual key code */
-    int ch;     /* Unicode codepoint, 0 when the key produces none */
-    int ctrl;
-    int shift;
-    int alt;
-} KeyInput;
+#include "vzkey.h"     /* KeyInput and the VZK_* codes */
 
 /* Called when the console is resized while input is blocked, so the
  * screen can be repainted before the next key arrives. */

@@ -9,6 +9,7 @@
  * subset of the Unicode East Asian Width property, not the full table.
  */
 #include "editor.h"
+#include "platform.h"
 
 /* Tab stops. A tab is not a fixed-width character: it advances to the
  * next multiple of the tab column count (VZ's `ht` variable / `Ta`
@@ -277,4 +278,33 @@ int cp_to_fullwidth(int cp)
     if (cp == ' ') return 0x3000;
     if (cp >= '!' && cp <= '~') return cp - '!' + 0xFF01;
     return cp;
+}
+
+/* ---------------- case-insensitive compares ---------------- */
+
+/* ASCII case folding only, which is what the callers want: file
+ * extensions, encoding names and the filer's name sort. Windows spells
+ * these _stricmp / _strnicmp and POSIX strcasecmp / strncasecmp; doing
+ * them here keeps that out of the platform backends. */
+int vz_stricmp(const char *a, const char *b)
+{
+    for (;; a++, b++) {
+        unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
+        if (x >= 'A' && x <= 'Z') x = (unsigned char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = (unsigned char)(y - 'A' + 'a');
+        if (x != y) return (int)x - (int)y;
+        if (!x) return 0;
+    }
+}
+
+int vz_strnicmp(const char *a, const char *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++, a++, b++) {
+        unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
+        if (x >= 'A' && x <= 'Z') x = (unsigned char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = (unsigned char)(y - 'A' + 'a');
+        if (x != y) return (int)x - (int)y;
+        if (!x) return 0;
+    }
+    return 0;
 }
